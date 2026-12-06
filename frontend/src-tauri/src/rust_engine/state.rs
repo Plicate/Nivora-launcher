@@ -434,6 +434,7 @@ pub fn overlay_state_from(config_home: &Path, data_home: &Path, now: f64) -> Val
             "system_metrics": system_metrics,
             "mods": [],
             "recording": recording,
+            "clips": super::recorder::clip_buffer_status(&json!({})).unwrap_or(json!({"active": false})),
             "overlay": overlay_settings,
         });
     };
@@ -465,6 +466,7 @@ pub fn overlay_state_from(config_home: &Path, data_home: &Path, now: f64) -> Val
         "system_metrics": system_metrics,
         "mods": mods,
         "recording": recording,
+        "clips": super::recorder::clip_buffer_status(&json!({})).unwrap_or(json!({"active": false})),
         "overlay": overlay_settings,
     })
 }
@@ -479,6 +481,8 @@ fn default_overlay_settings() -> Value {
         "show_clock": true, "show_system_metrics": true,
         "metrics_gpu": true, "metrics_disk": true, "metrics_temperatures": true,
         "system_metrics_display": "overlay", "show_chat": true,
+        "clip_buffer_enabled": true, "clip_buffer_seconds": 60,
+        "clip_length_seconds": 15, "hotkey_clip": "F8",
     })
 }
 

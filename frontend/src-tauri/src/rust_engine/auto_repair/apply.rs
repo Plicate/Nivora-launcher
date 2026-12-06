@@ -70,7 +70,11 @@ pub(super) fn string_list(value: Option<&Value>, limit: usize) -> Result<Vec<Str
         .take(limit)
         .filter_map(|item| {
             let text = item.as_str()?.trim().to_owned();
-            if text.is_empty() { None } else { Some(text) }
+            if text.is_empty() {
+                None
+            } else {
+                Some(text)
+            }
         })
         .collect())
 }

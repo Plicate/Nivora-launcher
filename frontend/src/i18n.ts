@@ -5,7 +5,6 @@ export type Locale = 'ru' | 'en'
 export const locale = ref<Locale>('ru')
 
 const EN: Record<string, string> = {
-  // навигация и заголовки страниц
   'Главная': 'Home', 'Играть': 'Play', 'Экземпляры': 'Instances', 'Аккаунты': 'Accounts',
   'Каталог': 'Catalog', 'Моды': 'Mods', 'Модпаки': 'Modpacks', 'Ресурспаки': 'Resource packs',
   'Шейдеры': 'Shaders', 'Датапаки': 'Data packs', 'Плагины': 'Plugins', 'Настройки': 'Settings',
@@ -20,7 +19,6 @@ const EN: Record<string, string> = {
   'Плагины для лаунчера': 'Launcher plugins', 'Разделы экземпляра': 'Instance sections',
   'Общие настройки': 'General settings', 'Базовая настройка': 'Basic setup',
 
-  // общие кнопки и действия
   'Сохранить': 'Save', 'Сохранить изменения': 'Save changes', 'Сохраняю…': 'Saving…',
   'Отмена': 'Cancel', 'Отменить': 'Undo', 'Повторить': 'Redo', 'Закрыть': 'Close',
   'Удалить': 'Delete', 'Убрать': 'Remove', 'Создать': 'Create', 'Изменить': 'Edit',
@@ -40,7 +38,6 @@ const EN: Record<string, string> = {
   'Папка': 'Folder', 'Новая папка': 'New folder', 'Путь к папке': 'Folder path',
   'Версия': 'Version', 'Версии': 'Versions', 'Редакция': 'Build',
 
-  // состояния и статусы
   'Изменения сохранены': 'Changes saved', 'Есть несохранённые изменения': 'There are unsaved changes',
   'Изменения применяются после сохранения': 'Changes apply after saving',
   'Версия не установлена': 'Version is not installed', 'Не определён': 'Unknown',
@@ -54,7 +51,6 @@ const EN: Record<string, string> = {
   'Вход отменён.': 'Sign-in canceled.', 'Игра завершила работу': 'The game exited cleanly',
   'Вход выполнен': 'Signed in', 'Выход выполнен': 'Signed out',
 
-  // единицы и время
   'мин': 'min', 'ч': 'h', 'сек': 'sec', 'МБ': 'MB', 'ГБ': 'GB', 'КБ': 'KB', 'байт': 'bytes',
   'байта': 'bytes', 'модов': 'mods', 'файлов': 'files', 'символов': 'characters',
 
@@ -62,7 +58,6 @@ const EN: Record<string, string> = {
   '3–16 символов: латиница, цифры и _': '3–16 characters: Latin letters, digits and _',
   'Ник должен быть не короче 3 символов': 'The nickname must be at least 3 characters long',
   'Ник должен быть не длиннее 16 символов': 'The nickname must be at most 16 characters long',
-  // авто-починка
   'Авто-починка': 'Auto-repair',
   'После краша': 'After a crash',
   'Предлагать починку после краша': 'Offer a repair after a crash',
@@ -95,7 +90,6 @@ const EN: Record<string, string> = {
   'Показать сейчас': 'Show now', 'Скорость': 'Speed', 'Таймаут': 'Timeout',
   'Показывать заставку': 'Show idle screen', 'Включить': 'Enable', 'Выключить': 'Disable',
 
-  // студия тем
   'Тема': 'Theme', 'Цвета': 'Colors', 'Формы': 'Shapes', 'Обои': 'Wallpaper',
   'Навигация': 'Navigation', 'Движение': 'Motion', 'Страницы': 'Pages',
   'Режим, акцент, шрифт, масштаб': 'Mode, accent, font, scale',
@@ -117,19 +111,16 @@ const EN: Record<string, string> = {
   'Поведение сайдбара': 'Sidebar behavior', 'Метеорный поток': 'Meteor shower',
   'Акварельные разводы': 'Watercolor wash', 'Своя заставка': 'Custom screen',
 
-  // диалоги
   'Подтверждение': 'Confirmation', 'Удалить безвозвратно?': 'Delete permanently?',
   'Это действие нельзя отменить.': 'This action cannot be undone.',
   'Сохранить и продолжить': 'Save and continue', 'Не сохранять': 'Don’t save',
   'Свой каталог': 'Custom catalog', 'Официальный каталог': 'Official catalog',
   'Укажите имя экземпляра': 'Enter an instance name', 'Имя сохранения': 'Save name',
 
-  // аккаунты
   'Войти через Microsoft': 'Sign in with Microsoft', 'Выйти': 'Sign out',
   'Microsoft аккаунт': 'Microsoft account', 'Оффлайн-аккаунт': 'Offline account',
   'Добавить аккаунт': 'Add account', 'Активный аккаунт': 'Active account',
 
-  // рабочая область Bedrock: консоль, скриншоты и снапшоты
   'Консоль сессии': 'Session console', 'Архив логов': 'Log archive',
   'Скриншоты Bedrock': 'Bedrock screenshots', 'Снапшоты контента': 'Content snapshots',
   'Создать снапшот': 'Create snapshot', 'Остановлена': 'Stopped',
@@ -139,7 +130,6 @@ const EN: Record<string, string> = {
   'Живой поток вывода игры Bedrock и архив прошлых сессий.': 'Live Bedrock game output and past session archives.',
   'Лог появится после запуска игры.': 'The log will appear after the game starts.',
 
-  // активность: остановка и копирование
   'Копировать содержимое': 'Copy contents',
   'Копировать путь': 'Copy path', 'Копировать ссылку': 'Copy link',
   'Свойства': 'Properties', 'Сохранить копию…': 'Save a copy…',
@@ -149,7 +139,6 @@ const EN: Record<string, string> = {
   'Остановка запрошена — операция завершит текущий шаг сама.': 'Stop requested — the operation will finish its current step on its own.',
   'Переименовать группу (экземпляры остаются в ней)': 'Rename the group (instances stay in it)',
 
-  // прочее частое
   'Неизвестная ошибка': 'Unknown error', 'Ошибка': 'Error', 'Информация': 'Information',
   'Подробнее': 'Details', 'Открыть настройки': 'Open settings', 'Фокус на поиск': 'Focus search',
   'Показать активность': 'Show activity', 'Сначала новые': 'Newest first',
@@ -157,7 +146,6 @@ const EN: Record<string, string> = {
   'Недавно обновлялись': 'Recently updated', 'Релизы': 'Releases',
   'Тестовые сборки': 'Test builds', 'Официальный каталог ядра': 'Official core catalog',
 
-  // экземпляры и профили запуска
   'Версия Minecraft': 'Minecraft version', 'Память JVM': 'JVM memory', 'Ширина окна': 'Window width',
   'Высота окна': 'Window height', 'по одному на строку': 'one per line', 'Восстановить': 'Restore',
   'Библиотека': 'Library', 'Отображаемое название': 'Display name', 'Порт': 'Port',

@@ -26,6 +26,10 @@ export const DEFAULT_OVERLAY_SETTINGS = {
   metrics_temperatures: true,
   system_metrics_display: 'overlay',
   show_chat: true,
+  clip_buffer_enabled: true,
+  clip_buffer_seconds: 60,
+  clip_length_seconds: 15,
+  hotkey_clip: 'F8',
 } as const
 
 const MODIFIERS = new Set(['ctrl', 'control', 'alt', 'option', 'shift', 'meta', 'super', 'command', 'commandorcontrol'])

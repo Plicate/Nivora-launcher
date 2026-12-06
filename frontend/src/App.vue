@@ -4,7 +4,7 @@ import ActivityPanel from './components/ActivityPanel.vue'
 import AppSidebar from './components/AppSidebar.vue'
 import BrandLogo from './components/BrandLogo.vue'
 import CatalogBadge from './components/CatalogBadge.vue'
-import CatalogDetailsDialog from './components/CatalogDetailsDialog.vue'
+const CatalogDetailsDialog = defineAsyncComponent(() => import('./components/CatalogDetailsDialog.vue'))
 import CloudStoragePanel from './components/CloudStoragePanel.vue'
 import CustomSelect from './components/CustomSelect.vue'
 import CoreBadge from './components/CoreBadge.vue'
@@ -12,15 +12,15 @@ import ColorPicker from './components/ColorPicker.vue'
 import Icon from './components/Icon.vue'
 import HotkeyInput from './components/HotkeyInput.vue'
 import InstanceGroups from './components/InstanceGroups.vue'
-import FirstRunExperience from './components/FirstRunExperience.vue'
+const FirstRunExperience = defineAsyncComponent(() => import('./components/FirstRunExperience.vue'))
 import MemoryField from './components/MemoryField.vue'
 import NumericStepper from './components/NumericStepper.vue'
 import LoaderBadge from './components/LoaderBadge.vue'
 import ModCardMeta from './components/ModCardMeta.vue'
 import BlockIconPicker from './components/BlockIconPicker.vue'
 import PluginViewRenderer from './components/PluginViewRenderer.vue'
-import PlicateRates from './components/PlicateRates.vue'
-import PlicateStore from './components/PlicateStore.vue'
+const PlicateRates = defineAsyncComponent(() => import('./components/PlicateRates.vue'))
+const PlicateStore = defineAsyncComponent(() => import('./components/PlicateStore.vue'))
 import { FRONTEND_BUILD_STAMP, bridge, inTauri } from './services/bridge'
 import { createCatalogWorkflow } from './services/catalogWorkflow'
 import { chooseAllowedCatalog } from './services/catalogSelection'
@@ -28,14 +28,15 @@ import { shouldOpenActivityAfterSessionStart } from './services/activityVisibili
 import { LAUNCHER_VERSION } from './version'
 import { composedBlockIcon } from './services/blockIcon'
 import { setLocale, type Locale } from './i18n'
-import { DEFAULT_OVERLAY_SETTINGS, bindGameHotkeys, initOverlayEventBridge, normalizeHotkey, normalizeOverlayHotkey, overlayLastError, overlayWaylandMode, overlayWindowRequested, setOverlayOpaqueWindow, setOverlayVisible, setOverlayWaylandMode, shouldDetachOverlayAfterMisses, toggleOverlay, toggleRecording, unbindGameHotkeys } from './services/overlay'
+import { DEFAULT_OVERLAY_SETTINGS, bindGameHotkeys, saveClip, initOverlayEventBridge, normalizeHotkey, normalizeOverlayHotkey, overlayLastError, overlayWaylandMode, overlayWindowRequested, setOverlayOpaqueWindow, setOverlayVisible, setOverlayWaylandMode, shouldDetachOverlayAfterMisses, toggleOverlay, toggleRecording, unbindGameHotkeys } from './services/overlay'
 import { chooseDialog, confirmDialog, promptDialog } from './services/dialogs'
 import { fileBrowserRequest, openInLauncherExplorer, pickFile, pickFiles, resolveFileBrowser, resolveFileBrowserDirectory, resolveFileBrowserMany, type PickedFile } from './services/fileBrowser'
 import ContextMenuHost from './components/ContextMenuHost.vue'
-import FileBrowserDialog from './components/FileBrowserDialog.vue'
+const FileBrowserDialog = defineAsyncComponent(() => import('./components/FileBrowserDialog.vue'))
 import CommandPalette from './components/CommandPalette.vue'
-import InstanceCompareDialog from './components/InstanceCompareDialog.vue'
-import AutotuneDialog from './components/AutotuneDialog.vue'
+const InstanceCompareDialog = defineAsyncComponent(() => import('./components/InstanceCompareDialog.vue'))
+const AutotuneDialog = defineAsyncComponent(() => import('./components/AutotuneDialog.vue'))
+const BenchmarkDialog = defineAsyncComponent(() => import('./components/BenchmarkDialog.vue'))
 import { createPluginController } from './services/pluginController'
 import { pluginRuntime } from './services/pluginRuntime'
 import { useModalFocus } from './services/modalFocus'
@@ -1249,9 +1250,19 @@ async function handleRecordingHotkey() {
   }
 }
 
+async function handleClipHotkey() {
+  try {
+    const message = await saveClip()
+    showToast(message)
+    notifySystemIfHidden(message)
+  } catch (error) {
+    showToast(errorMessage(error), 'danger')
+  }
+}
+
 async function attachOverlay(instanceName: string, options: { silent?: boolean } = {}) {
   overlayAttachedInstance = instanceName
-  const failed = await bindGameHotkeys(overlaySettingsDraft(), () => { void handleOverlayToggleHotkey() }, () => { void handleRecordingHotkey() })
+  const failed = await bindGameHotkeys(overlaySettingsDraft(), () => { void handleOverlayToggleHotkey() }, () => { void handleRecordingHotkey() }, () => { void handleClipHotkey() })
   if (failed.length && !options.silent) {
     const wayland = overlayWaylandMode()
     showToast(wayland
@@ -1310,7 +1321,7 @@ function startOverlayWatcher() {
   if (overlayWatchTimer !== undefined) return
   void initOverlayEventBridge(() => { void handleOverlayToggleHotkey() }, () => { inAppOverlayOpen.value = false })
   if (settingsDraft.overlay_settings.enabled) void attachOverlay(overlayAttachedInstance, { silent: true })
-  overlayWatchTimer = window.setInterval(() => { void pollOverlaySession() }, 3000)
+  overlayWatchTimer = window.setInterval(() => { void pollOverlaySession() }, 6000)
 }
 
 function stopOverlayWatcher() {
@@ -1386,7 +1397,6 @@ function runToastAction() {
   const action = toastAction.value
   toastAction.value = null
   if (!action) return
-  // после действия закрываем тост
   toastTimerRemaining = 0
   if (toastTimer) {
     window.clearTimeout(toastTimer)
@@ -1778,7 +1788,7 @@ async function pollTopbarMetrics() {
 watch(topbarMetricsVisible, (visible) => {
   if (visible) {
     void pollTopbarMetrics()
-    if (topbarMetricsTimer === undefined) topbarMetricsTimer = window.setInterval(() => { if (!document.hidden) void pollTopbarMetrics() }, 2000)
+    if (topbarMetricsTimer === undefined) topbarMetricsTimer = window.setInterval(() => { if (!document.hidden) void pollTopbarMetrics() }, 5000)
   } else if (topbarMetricsTimer !== undefined) {
     window.clearInterval(topbarMetricsTimer)
     topbarMetricsTimer = undefined
@@ -1921,6 +1931,7 @@ function handleGlobalKeydown(event: KeyboardEvent) {
   if (!overlayMode && settingsDraft.overlay_settings.enabled) {
     const overlayHotkey = normalizeOverlayHotkey(settingsDraft.overlay_settings.hotkey_overlay)
     const recordingHotkey = normalizeHotkey(settingsDraft.overlay_settings.hotkey_recording, 'F7')
+    const clipHotkey = normalizeHotkey(settingsDraft.overlay_settings.hotkey_clip, 'F8')
     const hardModifier = event.ctrlKey || event.altKey || event.metaKey
     if (!editing || hardModifier) {
       if (shortcutMatches(event, overlayHotkey)) {
@@ -1932,6 +1943,11 @@ function handleGlobalKeydown(event: KeyboardEvent) {
       if (shortcutMatches(event, recordingHotkey)) {
         event.preventDefault()
         void handleRecordingHotkey()
+        return
+      }
+      if (shortcutMatches(event, clipHotkey)) {
+        event.preventDefault()
+        void handleClipHotkey()
         return
       }
     }
@@ -2589,7 +2605,7 @@ async function installSelected() {
   }
   busy.value = true
   openActivity('Установка экземпляра', `${selectedVersion.value} · ${selectedLoaderLabel.value}`)
-  const name = creationName.value.trim()
+  const name = creationName.value.trim() || [selectedLoader.value, selectedVersion.value].filter(Boolean).join(' ')
   const replaceExisting = state.instances.some((value) => value.name === name)
   if (!name) {
     busy.value = false
@@ -2773,7 +2789,8 @@ async function downloadOfficialServerCore(name: string, core: string, version: s
 }
 
 async function createServer() {
-  const name = creationName.value.trim()
+  const coreLabel = serverCreation.install_mode === 'official' ? serverCreation.core : 'server'
+  const name = creationName.value.trim() || [coreLabel, serverCreation.version].filter(Boolean).join(' ')
   if (!name) {
     showToast('Укажите имя сервера')
     return
@@ -2947,7 +2964,6 @@ function pickFirstRunLanguage(next: Locale): void {
   try {
     window.localStorage.setItem('nivora-language-picked', next)
   } catch {
-    // сохраняем выбор приватного режима в настройках
   }
   void saveSettings()
   setFirstRunPhase('welcome')
@@ -3413,6 +3429,8 @@ function openInstanceCompare(instance: InstanceInfo) {
   compareDialogOpen.value = true
 }
 
+const benchmarkOpen = ref(false)
+
 function openInstanceAutotune(instance: InstanceInfo) {
   autotuneInstance.value = instance
 }
@@ -3838,7 +3856,7 @@ const settingsPageModel = {
         <button class="mobile-menu-button" type="button" aria-label="Открыть меню" @click="mobileMenuOpen = true">
           <Icon name="instances" :size="20" />
         </button>
-        <div class="page-heading">
+        <div v-if="currentView !== 'instance-settings'" class="page-heading">
 
           <h1>{{ page.title }}</h1>
         </div>
@@ -3931,7 +3949,7 @@ const settingsPageModel = {
                 <div v-if="creationKind === 'server'" class="server-create-form">
                     <div class="field-grid"><label class="field"><span>Имя сервера</span><input v-model="creationName" placeholder="Например, Survival Server" /></label><label class="field"><span>Отображаемое название</span><input v-model="serverCreation.display_name" placeholder="Survival Server" /></label></div>
                     <div class="choice-row server-source-row"><span class="choice-label"><strong>Источник ядра</strong><small>{{ serverCreation.install_mode === 'official' ? 'Официальная сборка загрузится автоматически.' : 'Готовый server.jar будет установлен как есть.' }}</small></span><div class="segmented-control" role="tablist" aria-label="Источник ядра"><button type="button" :class="{ active: serverCreation.install_mode === 'official' }" role="tab" :aria-selected="serverCreation.install_mode === 'official'" @click="selectOfficialServerCore"><Icon name="download" :size="13" />Официальное</button><button type="button" :class="{ active: serverCreation.install_mode === 'custom' }" role="tab" :aria-selected="serverCreation.install_mode === 'custom'" @click="selectCustomServerCore"><Icon name="upload" :size="13" />Собственный JAR</button></div></div>
-                     <div v-if="serverCreation.install_mode === 'official'" class="field-grid"><div class="field"><span class="field-heading-with-icon"><span>Ядро</span><CoreBadge :core="serverCreation.core" compact /></span><CustomSelect v-model="serverCreation.core" :options="serverCoreOptions" /></div><div class="field"><span>Версия Minecraft</span><CustomSelect v-model="serverCreation.version" :options="serverVersionOptions" :disabled="serverVersionsBusy" /></div></div>
+                     <div v-if="serverCreation.install_mode === 'official'" class="field field--wide"><span class="field-heading-with-icon"><span>Ядро</span><CoreBadge :core="serverCreation.core" compact /></span><div class="core-picker"><button v-for="core in serverCoreOptions" :key="core.value" class="core-choice" :class="{ 'core-choice--active': serverCreation.core === core.value }" type="button" v-tooltip="core.meta" @click="serverCreation.core = core.value"><CoreBadge :core="core.value" compact /><span>{{ core.label }}</span></button></div><CustomSelect v-model="serverCreation.core" :options="serverCoreOptions" aria-label="Ядро сервера" /></div><div v-if="serverCreation.install_mode === 'official'" class="field-grid"><div class="field"><span>Версия Minecraft</span><CustomSelect v-model="serverCreation.version" :options="serverVersionOptions" :disabled="serverVersionsBusy" /></div></div>
                       <div class="field-grid"><div class="field"><span>Порт</span><NumericStepper v-model="serverCreation.port" :min="1" :max="65535" aria-label="Порт сервера" /></div><div class="field"><span>Память JVM</span><div class="memory-input-row"><NumericStepper v-model="serverMemoryValue" :min="serverMemoryMinimum" :max="serverMemoryMaxValue" :step="serverMemoryStep" :decimals="serverMemoryDecimals" aria-label="Память JVM сервера" /><CustomSelect :model-value="serverMemoryUnit" :options="memoryUnitOptions" @update:model-value="setServerMemoryUnit" /></div><small class="field-help">Лимит {{ serverMemoryLimitLabel }}; 25% RAM оставляется системе. JVM получит {{ serverMemorySetting }}.</small></div></div>
                      <div v-if="serverCreation.install_mode === 'custom'" class="server-jar-drop" :class="{ 'server-jar-drop--active': serverCoreDragActive }" @dragenter.prevent="serverCoreDragActive = true" @dragover.prevent="serverCoreDragActive = true" @dragleave.prevent="serverCoreDragActive = false" @drop.prevent="onServerCoreDrop"><div><strong>{{ serverCreation.jar_name || 'Перетащите сюда server.jar' }}</strong><small>{{ serverCoreDragActive ? 'Отпустите файл, чтобы выбрать ядро.' : 'Перетащите JAR в эту область или выберите его на устройстве.' }}</small></div><button class="button button--small button--outline" type="button" @click="chooseServerCoreFile"><Icon name="upload" :size="14" />Выбрать JAR</button></div>
                     <label class="workspace-check server-eula-check"><input v-model="serverCreation.eula_accepted" type="checkbox" /><span><strong>Я принимаю EULA Minecraft</strong><small>Требуется только для запуска сервера.</small></span></label>
@@ -3952,7 +3970,8 @@ const settingsPageModel = {
                  :busy="busy"
                  :group-busy="groupActionBusy"
                  :layout="appearanceDraft.instance_layout"
-                 :button-customization="appearanceDraft.button_customization"
+                
+                  :button-customization="appearanceDraft.button_customization"
                  @update:layout="setInstanceLayout"
                  @update:active-filter="instanceGroupFilter = $event"
                  @new-instance="openCreateInstance"
@@ -3971,13 +3990,13 @@ const settingsPageModel = {
               </section>
 
                 <section data-page-view="instance-settings" class="page-content instance-workspace-page">
-                  <div class="section-intro">
-                    <div><h2>{{ selectedInstance?.display_name || selectedInstance?.name || 'Рабочая область экземпляра' }}</h2></div>
+                  <div class="section-intro" :class="{ 'section-intro--back-only': selectedInstance && selectedInstance.kind !== 'server' && selectedInstance.game_edition !== 'bedrock' }">
+                    <div v-if="!selectedInstance || selectedInstance.kind === 'server' || selectedInstance.game_edition === 'bedrock'"><h2>{{ selectedInstance?.display_name || selectedInstance?.name || 'Рабочая область экземпляра' }}</h2></div>
                     <button class="button button--outline" type="button" @click="setView('instances')"><Icon name="arrow-left" :size="15" />К экземплярам</button>
                   </div>
                    <ServerWorkspace v-if="currentView === 'instance-settings' && selectedInstance?.kind === 'server'" ref="serverWorkspaceRef" :key="`workspace-server-${selectedInstance.name}`" :instance="selectedInstance" :plugin-catalogs="state.settings.plugin_catalogs" :server-cores="state.server_cores" :focus-tab="instanceWorkspaceFocus" :confirm-destructive="settingsDraft.confirm_destructive_actions" :file-editor-mode="settingsDraft.file_editor" :snapshot-created="notifyPluginSnapshotCreated" @toast="showToast" @changed="refreshBootstrap" />
                      <BedrockWorkspace v-else-if="currentView === 'instance-settings' && selectedInstance?.game_edition === 'bedrock'" ref="bedrockWorkspaceRef" :key="`workspace-bedrock-${selectedInstance.name}`" :instance="selectedInstance" :busy="busy" :focus-tab="instanceWorkspaceFocus" :confirm-destructive="settingsDraft.confirm_destructive_actions" :file-editor-mode="settingsDraft.file_editor" @launch="launchExisting(selectedInstance)" @stop="stopExisting(selectedInstance)" @toast="showToast" @changed="refreshBootstrap" @activity="onBedrockActivity" />
-                     <InstanceWorkspace v-else-if="currentView === 'instance-settings' && selectedInstance" ref="instanceWorkspaceRef" :key="`workspace-client-${selectedInstance.name}`" :instance="selectedInstance" :account="selectedAccount" :account-info="effectiveAccount" :focus-tab="instanceWorkspaceFocus" :confirm-destructive="settingsDraft.confirm_destructive_actions" :file-editor-mode="settingsDraft.file_editor" :before-launch="beforeInstanceLaunch" :after-exit="notifyPluginAfterExit" :crash="notifyPluginCrash" :initial-crash="lastLaunchCrash" :snapshot-created="notifyPluginSnapshotCreated" @toast="showToast" @browse-mods="setView('mods')" @changed="refreshBootstrap" @groups-changed="state.settings.instance_groups = $event" @autotune="openInstanceAutotune(selectedInstance!)" />
+                     <InstanceWorkspace v-else-if="currentView === 'instance-settings' && selectedInstance" ref="instanceWorkspaceRef" :key="`workspace-client-${selectedInstance.name}`" :instance="selectedInstance" :account="selectedAccount" :account-info="effectiveAccount" :focus-tab="instanceWorkspaceFocus" :confirm-destructive="settingsDraft.confirm_destructive_actions" :file-editor-mode="settingsDraft.file_editor" :before-launch="beforeInstanceLaunch" :after-exit="notifyPluginAfterExit" :crash="notifyPluginCrash" :initial-crash="lastLaunchCrash" :snapshot-created="notifyPluginSnapshotCreated" @toast="showToast" @browse-mods="setView('mods')" @changed="refreshBootstrap" @groups-changed="state.settings.instance_groups = $event" @autotune="openInstanceAutotune(selectedInstance!)" @benchmark="benchmarkOpen = true" />
                  <div v-else class="empty-card"><span class="empty-orb empty-orb--large"><Icon name="settings" :size="28" /></span><h3>Экземпляр не выбран</h3><p>Вернитесь к списку экземпляров и откройте настройки нужного профиля.</p><button class="button button--accent" type="button" @click="setView('instances')">Открыть экземпляры</button></div>
               </section>
 
@@ -4312,6 +4331,14 @@ const settingsPageModel = {
         :instance="autotuneInstance"
         @close="autotuneInstance = null"
         @applied="onAutotuneApplied"
+        @toast="showToast"
+      />
+      </Transition>
+      <Transition name="dialog">
+      <BenchmarkDialog
+        v-if="benchmarkOpen"
+        :instance="selectedInstance?.name ?? ''"
+        @close="benchmarkOpen = false"
         @toast="showToast"
       />
       </Transition>

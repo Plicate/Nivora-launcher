@@ -627,6 +627,7 @@ export function createSettingsWorkflow(deps: SettingsWorkflowDependencies) {
           ...settingsDraft.overlay_settings,
           hotkey_overlay: normalizeOverlayHotkey(settingsDraft.overlay_settings.hotkey_overlay),
           hotkey_recording: normalizeHotkey(settingsDraft.overlay_settings.hotkey_recording, 'F7'),
+          hotkey_clip: normalizeHotkey(settingsDraft.overlay_settings.hotkey_clip, 'F8'),
         },
          backup_schedule: { ...settingsDraft.backup_schedule },
          launcher_profiles: settingsDraft.launcher_profiles.map((profile) => ({ ...profile, jvm_arguments: [...profile.jvm_arguments], game_arguments: [...profile.game_arguments] })),

@@ -24,12 +24,11 @@
   --ease-spring-soft: cubic-bezier(.3, 1.24, .5, 1);
 }
 
-/* --- базовая отделка: каретка, выделение, скроллбары, фокус --- */
 
 * { caret-color: var(--accent, var(--blue)); }
 *::selection { background: color-mix(in srgb, var(--accent, var(--blue)) 30%, transparent); }
 
-* { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--muted, #7d8591) 50%, transparent) transparent; }
+* { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--muted) 50%, transparent) transparent; }
 *::-webkit-scrollbar { width: 11px; height: 11px; }
 *::-webkit-scrollbar-track { background: transparent; }
 *::-webkit-scrollbar-corner { background: transparent; }
@@ -37,9 +36,9 @@
   border: 3px solid transparent;
   border-radius: 999px;
   background-clip: content-box;
-  background-color: color-mix(in srgb, var(--muted, #7d8591) 42%, transparent);
+  background-color: color-mix(in srgb, var(--muted) 42%, transparent);
 }
-*::-webkit-scrollbar-thumb:hover { background-color: color-mix(in srgb, var(--muted, #7d8591) 75%, transparent); }
+*::-webkit-scrollbar-thumb:hover { background-color: color-mix(in srgb, var(--muted) 75%, transparent); }
 *::-webkit-scrollbar-thumb:active { background-color: color-mix(in srgb, var(--accent, var(--blue)) 60%, transparent); }
 
 :focus { outline: none; }
@@ -49,12 +48,10 @@
   border-radius: 4px;
 }
 
-/* --- переходы страниц: глубже хореография, пружина на zoom --- */
 
 .page-transition--animate { animation-timing-function: var(--ease-out-expo); }
 .animation-style--scale .page-transition--animate { animation-timing-function: var(--ease-spring-soft); }
 
-/* --- кнопки: шаг при наведении, нажатие, микро-подсказка иконки --- */
 
 .button {
   transition:
@@ -74,11 +71,10 @@
   box-shadow: 0 6px 20px color-mix(in srgb, var(--accent, var(--blue)) 28%, transparent);
 }
 .button--danger:hover:not(:disabled) {
-  box-shadow: 0 6px 20px color-mix(in srgb, var(--danger, #e5484d) 30%, transparent);
+  box-shadow: 0 6px 20px color-mix(in srgb, var(--danger) 30%, transparent);
 }
 
 
-/* --- карточки: подъём на 2px, тень и граница откликаются --- */
 
 .mod-card, .theme-card, .store-card, .plugin-card, .workspace-card, .workspace-asset,
 .settings-card, .cloud-card, .launcher-profile-card, .dep-graph-card, .file-browser-card,
@@ -97,13 +93,11 @@
   border-color: var(--line-strong, rgba(255, 255, 255, .13));
 }
 
-/* строки списков: мягкая подсветка без подъёма */
 .instance-row, .account-row, .server-file-row, .server-plugin-row, .server-snapshot-row,
 .cloud-file-row, .skin-library-item, .workspace-list-row, .sidebar-group-item, .rates-server-card {
   transition: background-color var(--motion-fast) ease, border-color var(--motion-fast) ease, color var(--motion-fast) ease;
 }
 
-/* --- боковая навигация: сдвиг, отклик иконки, индикатор --- */
 
 .nav-item {
   transition:
@@ -119,7 +113,6 @@
 .nav-item:active .nav-item-icon { transform: scale(.94); }
 .sidebar-account, .sidebar-footer { transition: opacity var(--motion-base) ease, transform var(--motion-base) var(--ease-out-expo); }
 
-/* --- вкладки воркспейса: подчёркивание прорисовывается --- */
 
 .workspace-tab { position: relative; transition: color var(--motion-fast) ease, background-color var(--motion-fast) ease, border-color var(--motion-fast) ease, transform var(--motion-fast) var(--ease-spring-soft); }
 .workspace-tab::after {
@@ -138,7 +131,6 @@
 .workspace-tab:hover::after { transform: scaleX(.55); }
 .workspace-tab[aria-selected='true']::after, .workspace-tab--active::after { transform: scaleX(1); }
 
-/* --- чипы, бейджи, пилюли статусов --- */
 
 .dep-chip, .catalog-badge, .count-badge, .instance-tag-chip, .crash-mod-chip {
   transition: transform var(--motion-fast) var(--ease-spring-soft), background-color var(--motion-fast) ease, border-color var(--motion-fast) ease;
@@ -147,7 +139,6 @@
 
 .cloud-status-pill, .asset-state-chip { transition: background-color var(--motion-base) ease, color var(--motion-base) ease, box-shadow var(--motion-base) ease; }
 
-/* --- селекты, диалоги, тосты: пружина вместо линейности --- */
 
 .custom-select-menu { animation: dropdown-in var(--motion-fast) var(--ease-spring-soft) both; }
 .custom-select-option { transition: background-color var(--motion-instant) ease, color var(--motion-instant) ease; }
@@ -156,14 +147,12 @@
 .toast-enter-active { transition: opacity var(--motion-base) ease, transform var(--motion-base) var(--ease-spring); }
 .toast-enter-from { transform: translateY(16px) scale(.96); }
 
-/* --- вход оболочки: один раз при старте, только прозрачность --- */
 
 .app-shell { animation: shell-in var(--motion-slow) var(--ease-out-expo) both; }
 @keyframes shell-in { from { opacity: 0; } to { opacity: 1; } }
 .animations--full .brand-lockup { animation: brand-in var(--motion-deliberate) var(--ease-out-expo) both; }
 @keyframes brand-in { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
 
-/* --- стаггер входа: глубже каскад и шире покрытие --- */
 
 .animations--full .page-content > :nth-child(5), .animations--full .page-content .mod-card:nth-child(5n),
 .animations--full .page-content .theme-card:nth-child(5n), .animations--full .page-content .store-card:nth-child(5n) {
@@ -180,7 +169,6 @@
   animation: surface-in var(--surface-duration, .3s) cubic-bezier(.22, .68, .32, 1) both;
 }
 
-/* --- уважение к системной настройке уменьшенного движения --- */
 
 @media (prefers-reduced-motion: reduce) {
   .button, .nav-item, .nav-item-icon, .mod-card, .theme-card, .store-card, .plugin-card,

@@ -258,7 +258,7 @@ onBeforeUnmount(() => {
 .network-controls { display: grid; grid-template-columns: 1fr 1fr auto; gap: 16px; align-items: end; }
 .network-controls small, .network-note { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.6; }
 .network-port { display: block; padding: 10px 0; color: var(--text); font-size: 16px; }
-.network-error { display: grid; gap: 6px; padding: 13px; border: 1px solid color-mix(in srgb, var(--danger, #ff8c8c) 45%, var(--line)); border-radius: var(--radius-control, 10px); color: var(--danger, #ff8c8c); font-size: 12px; overflow-wrap: anywhere; }
+.network-error { display: grid; gap: 6px; padding: 13px; border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--line)); border-radius: var(--radius-control, 10px); color: var(--danger); font-size: 12px; overflow-wrap: anywhere; }
 .network-report { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .network-report > div { display: grid; gap: 7px; padding: 13px; border: 1px solid var(--line); border-radius: var(--radius-control, 10px); }
 .network-report span, .network-address-output > span { color: var(--muted); font-size: 10px; }

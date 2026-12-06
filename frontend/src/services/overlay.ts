@@ -143,6 +143,7 @@ async function initialOverlayGeometry(): Promise<{ width: number; height: number
 }
 
 async function coverActiveMonitor(overlay: WebviewWindow): Promise<void> {
+  if (overlayWindowMode() === 'fallback') return
   try {
     const monitor = await currentMonitor()
     if (!monitor) return
@@ -246,6 +247,7 @@ export async function bindGameHotkeys(
   settings: OverlaySettings,
   onOverlayToggle: () => void,
   onRecordingToggle: () => void,
+  onClipSave?: () => void,
 ): Promise<string[]> {
   if (!inTauri()) return []
   const run = hotkeyBindChain.catch(() => undefined).then(async () => {
@@ -254,6 +256,7 @@ export async function bindGameHotkeys(
     [normalizeOverlayHotkey(settings.hotkey_overlay), onOverlayToggle],
     [normalizeHotkey(settings.hotkey_recording, 'F7'), onRecordingToggle],
   ]
+  if (onClipSave) bindings.push([normalizeHotkey(settings.hotkey_clip, 'F8'), onClipSave])
   if (waylandSession) return bindings.map(([combination]) => combination)
   const failed: string[] = []
   for (const [combination, handler] of bindings) {
@@ -297,6 +300,12 @@ export async function toggleRecording(instanceName: string): Promise<string> {
   const started = await bridge.recordingStart(instanceName)
   if (!started.active) throw new Error('Запись не началась — смотрите лог recordings/last-recording.log')
   return `Запись начата · ${started.encoder}`
+}
+
+export async function saveClip(): Promise<string> {
+  const saved = await bridge.clipSave()
+  const name = recordingFileName(saved.file)
+  return `Клип сохранён: ${name || saved.file} · ${saved.seconds.toFixed(1)} с`
 }
 
 function describeOverlayWindowMode(): string {

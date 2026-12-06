@@ -101,6 +101,8 @@ fn default_overlay_settings() -> Value {
         "metrics_gpu": true, "metrics_cpu": true, "metrics_ram": true,
         "metrics_disk": true, "metrics_temperatures": true,
         "system_metrics_display": "overlay", "show_chat": true,
+        "clip_buffer_enabled": true, "clip_buffer_seconds": 60,
+        "clip_length_seconds": 15, "hotkey_clip": "F8",
     })
 }
 
@@ -1926,6 +1928,10 @@ fn normalize_overlay_settings(value: &Value) -> Value {
         "metrics_temperatures": bool_field("metrics_temperatures", true),
         "system_metrics_display": enum_field("system_metrics_display", &["overlay", "always"], "overlay"),
         "show_chat": bool_field("show_chat", true),
+        "clip_buffer_enabled": bool_field("clip_buffer_enabled", true),
+        "clip_buffer_seconds": bounded_int(raw.get("clip_buffer_seconds").unwrap_or(&json!(60)), 30, 600, 60),
+        "clip_length_seconds": bounded_int(raw.get("clip_length_seconds").unwrap_or(&json!(15)), 5, 60, 15),
+        "hotkey_clip": hotkey("hotkey_clip", "F8"),
     })
 }
 

@@ -38,6 +38,155 @@ const MODPACK_METADATA_FILES: [&str; 7] = [
     "instance.cfg",
 ];
 
+extern "C" {
+    fn niv_mp_call(request: *const u8, len: usize) -> *mut u8;
+    fn niv_mp_free(ptr: *mut u8);
+    fn niv_mp_archive_name(
+        input: *const u8,
+        len: usize,
+        out: *mut *mut u8,
+        out_len: *mut usize,
+        err: *mut *mut u8,
+        err_len: *mut usize,
+    ) -> i32;
+    fn niv_mp_safe_archive_name(
+        input: *const u8,
+        len: usize,
+        out: *mut *mut u8,
+        out_len: *mut usize,
+        err: *mut *mut u8,
+        err_len: *mut usize,
+    ) -> i32;
+    fn niv_mp_archive_destination(
+        input: *const u8,
+        len: usize,
+        out: *mut *mut u8,
+        out_len: *mut usize,
+        err: *mut *mut u8,
+        err_len: *mut usize,
+    ) -> i32;
+    fn niv_mp_strip_modpack_prefix(
+        input: *const u8,
+        len: usize,
+        out: *mut *mut u8,
+        out_len: *mut usize,
+        err: *mut *mut u8,
+        err_len: *mut usize,
+    ) -> i32;
+    fn niv_mp_loader_managed_path(input: *const u8, len: usize) -> i32;
+    fn niv_mp_is_server_override(input: *const u8, len: usize) -> i32;
+}
+
+fn niv_mp_heap_string(ptr: *mut u8, len: usize) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let text =
+        unsafe { String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned() };
+    unsafe { niv_mp_free(ptr) };
+    text
+}
+
+fn niv_mp_string_result(
+    code: i32,
+    out: *mut u8,
+    out_len: usize,
+    err: *mut u8,
+    err_len: usize,
+) -> Result<String, String> {
+    if code == 0 {
+        Ok(niv_mp_heap_string(out, out_len))
+    } else if code == 1 {
+        Err(niv_mp_heap_string(err, err_len))
+    } else {
+        Err("modpacks_core: не хватило памяти".to_owned())
+    }
+}
+
+fn niv_mp_request(command: &str, args: Value) -> Result<Value, String> {
+    let mut request = Map::new();
+    request.insert("cmd".to_owned(), Value::String(command.to_owned()));
+    if let Value::Object(fields) = args {
+        for (key, value) in fields {
+            request.insert(key, value);
+        }
+    }
+    let text = Value::Object(request).to_string();
+    let out = unsafe { niv_mp_call(text.as_ptr(), text.len()) };
+    if out.is_null() {
+        return Err("modpacks_core: не хватило памяти".to_owned());
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *out.add(len) != 0 {
+            len += 1;
+        }
+    }
+    let response = niv_mp_heap_string(out, len);
+    let parsed: Value = serde_json::from_str(&response).map_err(|error| error.to_string())?;
+    if parsed.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        Ok(parsed.get("v").cloned().unwrap_or(Value::Null))
+    } else {
+        Err(parsed
+            .get("e")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned())
+    }
+}
+
+fn modpack_result_from(value: Result<Value, String>) -> ModpackResult {
+    let fields = value
+        .ok()
+        .and_then(|item| item.as_object().cloned())
+        .unwrap_or_default();
+    let dict = fields
+        .get("result")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let text = |key: &str| {
+        dict.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    ModpackResult {
+        source: text("source"),
+        project_id: text("project_id"),
+        title: text("title"),
+        description: text("description"),
+        author: text("author"),
+        icon_url: text("icon_url"),
+        downloads: dict
+            .get("downloads")
+            .and_then(|item| item.as_i64())
+            .unwrap_or(0),
+        version: text("version"),
+        download_url: text("download_url"),
+        file_name: text("file_name"),
+        game_versions: dict
+            .get("game_versions")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        released_at: fields
+            .get("released_at")
+            .and_then(|item| item.as_i64())
+            .unwrap_or(0),
+        updated_at: fields
+            .get("updated_at")
+            .and_then(|item| item.as_i64())
+            .unwrap_or(0),
+        manifest_files: Vec::new(),
+    }
+}
+
 fn is_symlink(path: &Path) -> bool {
     fs::symlink_metadata(path)
         .map(|meta| meta.is_symlink())
@@ -47,85 +196,44 @@ fn is_symlink(path: &Path) -> bool {
 // ------------------------------------------------------------- утилиты ----
 
 fn text_value(value: &Value) -> String {
-    match value {
-        Value::String(text) => text.trim().to_owned(),
-        Value::Object(fields) => text_value(
-            fields
-                .get("name")
-                .or_else(|| fields.get("displayName"))
-                .or_else(|| fields.get("text"))
-                .or_else(|| fields.get("url"))
-                .unwrap_or(&Value::Null),
-        ),
-        Value::Array(items) => items
-            .iter()
-            .map(text_value)
-            .filter(|item| !item.is_empty())
-            .collect::<Vec<_>>()
-            .join(", "),
-        Value::Number(number) => number.to_string(),
-        Value::Bool(flag) => (if *flag { "True" } else { "False" }).to_owned(),
-        Value::Null => String::new(),
-    }
+    niv_mp_request("text_value", json!({ "v": value }))
+        .ok()
+        .and_then(|item| item.as_str().map(str::to_owned))
+        .unwrap_or_default()
 }
 
 fn int_value(value: &Value) -> i64 {
-    let parsed = match value {
-        Value::Number(number) => number
-            .as_i64()
-            .or_else(|| number.as_f64().map(|value| value as i64))
-            .unwrap_or(0),
-        Value::String(text) => text.trim().parse::<i64>().unwrap_or(0),
-        _ => 0,
-    };
-    parsed.max(0)
+    niv_mp_request("int_value", json!({ "v": value }))
+        .ok()
+        .and_then(|item| item.as_i64())
+        .unwrap_or(0)
 }
 
 fn optional_int(value: &Value) -> Option<u64> {
-    match value {
-        Value::Null => None,
-        Value::Number(number) => number
-            .as_i64()
-            .or_else(|| number.as_f64().map(|value| value as i64))
-            .map(|value| value.max(0) as u64),
-        Value::String(text) => text
-            .trim()
-            .parse::<i64>()
-            .ok()
-            .map(|value| value.max(0) as u64),
-        _ => None,
-    }
+    niv_mp_request("optional_int", json!({ "v": value }))
+        .ok()
+        .and_then(|item| item.as_u64())
 }
 
 fn game_versions(value: &Value) -> Vec<String> {
-    let candidates = value
-        .get("game_versions")
-        .or_else(|| value.get("gameVersions"))
-        .or_else(|| value.get("minecraftVersions"))
-        .or_else(|| value.get("minecraft_versions"))
-        .or_else(|| value.get("minecraft"));
-    match candidates {
-        Some(Value::String(text)) => vec![text.trim().to_owned()]
-            .into_iter()
-            .filter(|item| !item.is_empty())
-            .collect(),
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(text_value)
-            .filter(|item| !item.is_empty())
-            .collect(),
-        _ => Vec::new(),
-    }
+    niv_mp_request("game_versions", json!({ "v": value }))
+        .ok()
+        .and_then(|item| {
+            item.as_array().map(|rows| {
+                rows.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
 }
 
 fn field_text(item: &Map<String, Value>, keys: &[&str]) -> String {
-    for key in keys {
-        let text = text_value(item.get(*key).unwrap_or(&Value::Null));
-        if !text.is_empty() {
-            return text;
-        }
-    }
-    String::new()
+    niv_mp_request("field_text", json!({ "item": item, "keys": keys }))
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default()
 }
 
 fn field_text_or(item: &Map<String, Value>, keys: &[&str], fallback: &str) -> String {
@@ -138,26 +246,36 @@ fn field_text_or(item: &Map<String, Value>, keys: &[&str], fallback: &str) -> St
 }
 
 fn safe_archive_name(value: &str) -> String {
-    let normalized = value.replace('\\', "/");
-    let name = normalized.rsplit('/').next().unwrap_or_default().to_owned();
-    if name.is_empty() || name == "." || name == ".." || name != normalized {
-        return "modpack.zip".to_owned();
+    let mut out: *mut u8 = std::ptr::null_mut();
+    let mut out_len: usize = 0;
+    let mut err: *mut u8 = std::ptr::null_mut();
+    let mut err_len: usize = 0;
+    let code = unsafe {
+        niv_mp_safe_archive_name(
+            value.as_ptr(),
+            value.len(),
+            &mut out,
+            &mut out_len,
+            &mut err,
+            &mut err_len,
+        )
+    };
+    if code == 0 {
+        niv_mp_heap_string(out, out_len)
+    } else {
+        niv_mp_heap_string(err, err_len)
     }
-    name.chars().take(160).collect()
 }
 
 /// принимает только SHA-1, SHA-256 и SHA-512 нужной длины в шестнадцатеричном виде
 fn publisher_hashes(value: &Value) -> [Option<String>; 3] {
-    let lengths = [("sha1", 40usize), ("sha256", 64), ("sha512", 128)];
     let mut hashes: [Option<String>; 3] = [None, None, None];
-    for (position, (algorithm, length)) in lengths.iter().enumerate() {
-        let digest = text_value(value.get(*algorithm).unwrap_or(&Value::Null)).to_lowercase();
-        if digest.len() == *length
-            && digest
-                .chars()
-                .all(|character| character.is_ascii_hexdigit())
-        {
-            hashes[position] = Some(digest);
+    if let Some(items) = niv_mp_request("publisher_hashes", json!({ "v": value }))
+        .ok()
+        .and_then(|item| item.as_array().cloned())
+    {
+        for (position, item) in items.iter().enumerate().take(3) {
+            hashes[position] = item.as_str().map(str::to_owned);
         }
     }
     hashes
@@ -202,110 +320,76 @@ fn validate_curseforge_download_url(value: &str) -> Result<(), String> {
 
 /// отклоняет абсолютные пути и компоненты `.` или `..`
 fn archive_name(value: &str) -> Result<String, String> {
-    let normalized = value.replace('\\', "/");
-    let normalized = normalized.trim_end_matches('/');
-    if normalized.contains('\0')
-        || normalized.starts_with('/')
-        || normalized
-            .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..")
-    {
-        return Err("Модпак содержит небезопасный путь".to_owned());
-    }
-    Ok(normalized.to_owned())
+    let mut out: *mut u8 = std::ptr::null_mut();
+    let mut out_len: usize = 0;
+    let mut err: *mut u8 = std::ptr::null_mut();
+    let mut err_len: usize = 0;
+    let code = unsafe {
+        niv_mp_archive_name(
+            value.as_ptr(),
+            value.len(),
+            &mut out,
+            &mut out_len,
+            &mut err,
+            &mut err_len,
+        )
+    };
+    niv_mp_string_result(code, out, out_len, err, err_len)
 }
 
 fn archive_prefix(names: &[String]) -> String {
-    if names.is_empty() {
-        return String::new();
-    }
-    let mut first_parts: HashSet<&str> = HashSet::new();
-    for value in names.iter().filter(|value| !value.is_empty()) {
-        first_parts.insert(value.split('/').next().unwrap_or_default());
-    }
-    let prefix = if first_parts.len() == 1 {
-        first_parts
-            .into_iter()
-            .next()
-            .unwrap_or_default()
-            .to_owned()
-    } else {
-        String::new()
-    };
-    if !prefix.is_empty() {
-        let with_slash = format!("{prefix}/");
-        if names.iter().any(|value| {
-            matches!(
-                value.strip_prefix(&with_slash),
-                Some("modrinth.index.json") | Some("manifest.json")
-            )
-        }) {
-            return with_slash;
-        }
-    }
-    String::new()
+    niv_mp_request("archive_prefix", json!({ "names": names }))
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default()
 }
 
 fn strip_modpack_prefix(value: &str) -> String {
-    let Ok(normalized) = archive_name(value) else {
-        return value.replace('\\', "/");
+    let mut out: *mut u8 = std::ptr::null_mut();
+    let mut out_len: usize = 0;
+    let mut err: *mut u8 = std::ptr::null_mut();
+    let mut err_len: usize = 0;
+    let code = unsafe {
+        niv_mp_strip_modpack_prefix(
+            value.as_ptr(),
+            value.len(),
+            &mut out,
+            &mut out_len,
+            &mut err,
+            &mut err_len,
+        )
     };
-    let mut parts: Vec<&str> = normalized.split('/').collect();
-    while let Some(first) = parts.first() {
-        if MODPACK_ROOT_PREFIXES.contains(&first.to_lowercase().as_str()) {
-            parts.remove(0);
-        } else {
-            break;
-        }
+    if code == 0 {
+        niv_mp_heap_string(out, out_len)
+    } else {
+        niv_mp_heap_string(err, err_len)
     }
-    parts.join("/")
 }
 
 fn loader_managed_path(value: &str) -> bool {
-    let stripped = strip_modpack_prefix(value);
-    let first = stripped.split('/').next().unwrap_or_default();
-    !stripped.is_empty() && LOADER_MANAGED_ROOTS.contains(&first)
+    unsafe { niv_mp_loader_managed_path(value.as_ptr(), value.len()) == 1 }
 }
 
 fn archive_destination(value: &str) -> Result<String, String> {
-    let normalized = archive_name(value)?;
-    let mut parts: Vec<String> = normalized.split('/').map(str::to_owned).collect();
-    if parts
-        .iter()
-        .any(|part| part.eq_ignore_ascii_case("server-overrides"))
-    {
-        return Ok(String::new());
-    }
-    while let Some(first) = parts.first() {
-        if MODPACK_ROOT_PREFIXES.contains(&first.to_lowercase().as_str()) {
-            parts.remove(0);
-        } else {
-            break;
-        }
-    }
-    if parts.is_empty() {
-        return Ok(String::new());
-    }
-    if parts.iter().any(|part| part.starts_with(".trial-launcher")) {
-        return Err("Модпак не может заменять служебные файлы лаунчера".to_owned());
-    }
-    if MODPACK_METADATA_FILES.contains(&parts[0].as_str()) {
-        return Ok(String::new());
-    }
-    if LOADER_MANAGED_ROOTS.contains(&parts[0].as_str()) {
-        // эти каталоги принадлежат лаунчеру и не должны заменяться из архива
-        return Ok(String::new());
-    }
-    Ok(parts.join("/"))
+    let mut out: *mut u8 = std::ptr::null_mut();
+    let mut out_len: usize = 0;
+    let mut err: *mut u8 = std::ptr::null_mut();
+    let mut err_len: usize = 0;
+    let code = unsafe {
+        niv_mp_archive_destination(
+            value.as_ptr(),
+            value.len(),
+            &mut out,
+            &mut out_len,
+            &mut err,
+            &mut err_len,
+        )
+    };
+    niv_mp_string_result(code, out, out_len, err, err_len)
 }
 
 fn is_server_override(value: &str) -> bool {
-    match archive_name(value) {
-        Ok(normalized) => normalized
-            .split('/')
-            .any(|part| part.eq_ignore_ascii_case("server-overrides")),
-        Err(_) => false,
-    }
+    unsafe { niv_mp_is_server_override(value.as_ptr(), value.len()) == 1 }
 }
 
 /// распознаёт символьные ссылки по Unix-режиму записи ZIP
@@ -619,67 +703,25 @@ impl ModpackResult {
 }
 
 fn rows(value: &Value, keys: &[&str]) -> Vec<Map<String, Value>> {
-    if let Some(items) = value.as_array() {
-        return items.iter().filter_map(Value::as_object).cloned().collect();
-    }
-    let Some(fields) = value.as_object() else {
-        return Vec::new();
-    };
-    for key in keys {
-        if let Some(Value::Array(items)) = fields.get(*key) {
-            return items.iter().filter_map(Value::as_object).cloned().collect();
-        }
-    }
-    Vec::new()
+    niv_mp_request("rows", json!({ "v": value, "keys": keys }))
+        .ok()
+        .and_then(|item| {
+            item.as_array().map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(Value::as_object)
+                    .cloned()
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
 }
 
 fn find_archive(value: &Value) -> Map<String, Value> {
-    let Some(fields) = value.as_object() else {
-        return Map::new();
-    };
-    let direct_keys = [
-        "download_url",
-        "downloadUrl",
-        "download",
-        "archive_url",
-        "archiveUrl",
-        "url",
-    ];
-    for key in direct_keys {
-        if let Some(Value::String(candidate)) = fields.get(key) {
-            let lowered = candidate.to_lowercase();
-            if lowered.ends_with(".zip") || lowered.ends_with(".mrpack") {
-                let mut found = Map::new();
-                found.insert("url".to_owned(), json!(candidate));
-                for name in ["sha1", "sha256", "sha512", "size"] {
-                    if let Some(item) = fields.get(name) {
-                        found.insert(name.to_owned(), item.clone());
-                    }
-                }
-                return found;
-            }
-        }
-    }
-    for key in ["files", "downloads", "artifacts", "builds", "versions"] {
-        match fields.get(key) {
-            Some(Value::Array(items)) => {
-                for row in items {
-                    let found = find_archive(row);
-                    if !found.is_empty() {
-                        return found;
-                    }
-                }
-            }
-            Some(nested @ Value::Object(_)) => {
-                let found = find_archive(nested);
-                if !found.is_empty() {
-                    return found;
-                }
-            }
-            _ => {}
-        }
-    }
-    Map::new()
+    niv_mp_request("find_archive", json!({ "v": value }))
+        .ok()
+        .and_then(|item| item.as_object().cloned())
+        .unwrap_or_default()
 }
 
 fn pick_version(
@@ -687,200 +729,109 @@ fn pick_version(
     game_version: &str,
     version: &str,
 ) -> Map<String, Value> {
-    if !version.is_empty() {
-        for row in rows {
-            if field_text(row, &["id", "version_id", "version"]) == version {
-                return row.clone();
-            }
-        }
-    }
-    if !game_version.is_empty() {
-        for row in rows {
-            if game_versions(&Value::Object(row.clone()))
-                .iter()
-                .any(|item| item == game_version)
-            {
-                return row.clone();
-            }
-        }
-    }
-    rows.first().cloned().unwrap_or_default()
+    let entries: Vec<Value> = rows.iter().map(|row| Value::Object(row.clone())).collect();
+    niv_mp_request(
+        "pick_version",
+        json!({ "rows": entries, "game_version": game_version, "version": version }),
+    )
+    .ok()
+    .and_then(|item| item.as_object().cloned())
+    .unwrap_or_default()
 }
 
 fn timestamp_value(value: &Value) -> i64 {
-    value
-        .as_i64()
-        .or_else(|| {
-            value
-                .as_str()
-                .and_then(|text| text.trim().parse::<i64>().ok())
-        })
+    niv_mp_request("timestamp_value", json!({ "v": value }))
+        .ok()
+        .and_then(|item| item.as_i64())
         .unwrap_or(0)
-        .max(0)
 }
 
 fn ftb_game_versions(item: &Map<String, Value>) -> Vec<String> {
-    let mut versions = game_versions(&Value::Object(item.clone()));
-    if let Some(releases) = item.get("versions").and_then(Value::as_array) {
-        for release in releases {
-            let Some(targets) = release.get("targets").and_then(Value::as_array) else {
-                continue;
-            };
-            for target in targets {
-                let platform = text_value(
-                    target
-                        .get("name")
-                        .or_else(|| target.get("platform"))
-                        .unwrap_or(&Value::Null),
-                )
-                .to_lowercase();
-                let target_type = target
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_lowercase();
-                if platform == "minecraft" || target_type == "game" {
-                    let version = text_value(target.get("version").unwrap_or(&Value::Null));
-                    if !version.is_empty() && !versions.contains(&version) {
-                        versions.push(version);
-                    }
-                }
-            }
-        }
-    }
-    versions
+    niv_mp_request("ftb_game_versions", json!({ "item": item }))
+        .ok()
+        .and_then(|value| {
+            value.as_array().map(|rows| {
+                rows.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
 }
 
 fn technic_update_timestamp(item: &Map<String, Value>) -> i64 {
-    item.get("feed")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(|entry| timestamp_value(entry.get("date").unwrap_or(&Value::Null)))
-        .max()
+    niv_mp_request("technic_update_timestamp", json!({ "item": item }))
+        .ok()
+        .and_then(|item| item.as_i64())
         .unwrap_or(0)
 }
 
 fn ftb_result(item: &Map<String, Value>) -> ModpackResult {
-    let archive = find_archive(&Value::Object(item.clone()));
-    ModpackResult::new(
-        "ftb",
-        &field_text_or(item, &["id", "project_id", "slug"], ""),
-        field_text_or(item, &["name", "title", "displayName"], "FTB Modpack"),
-        field_text(item, &["synopsis", "description", "summary"]),
-        field_text(item, &["author", "authors"]),
-        field_text(item, &["icon", "logo", "logoUrl", "icon_url"]),
-        int_value(
-            item.get("downloads")
-                .or_else(|| item.get("downloadCount"))
-                .or_else(|| item.get("installs"))
-                .or_else(|| item.get("install_count"))
-                .unwrap_or(&Value::Null),
-        ),
-        field_text(item, &["version", "version_id", "latestVersion"]),
-        field_text(&archive, &["url", "download_url"]),
-        safe_archive_name(&field_text_or(
-            &archive,
-            &["file_name", "filename"],
-            "ftb-modpack.zip",
-        )),
-        ftb_game_versions(item),
-        timestamp_value(item.get("released").unwrap_or(&Value::Null)),
-        timestamp_value(item.get("updated").unwrap_or(&Value::Null)),
-    )
+    modpack_result_from(niv_mp_request("ftb_result", json!({ "item": item })))
 }
 
 fn technic_result(item: &Map<String, Value>) -> ModpackResult {
-    let archive = find_archive(&Value::Object(item.clone()));
-    ModpackResult::new(
-        "technic",
-        &field_text_or(item, &["slug", "id", "name"], ""),
-        field_text_or(
-            item,
-            &["displayName", "display_name", "name"],
-            "Technic Modpack",
-        ),
-        field_text(item, &["description", "synopsis"]),
-        field_text(item, &["author", "username", "user"]),
-        field_text(item, &["iconUrl", "icon_url", "logoUrl", "icon", "logo"]),
-        int_value(
-            item.get("downloads")
-                .or_else(|| item.get("downloadCount"))
-                .or_else(|| item.get("installs"))
-                .unwrap_or(&Value::Null),
-        ),
-        field_text(item, &["version", "build", "recommendedBuild"]),
-        field_text(&archive, &["url", "download_url"]),
-        safe_archive_name(&field_text_or(
-            &archive,
-            &["file_name", "filename"],
-            "technic-modpack.zip",
-        )),
-        game_versions(&Value::Object(item.clone())),
-        0,
-        technic_update_timestamp(item),
-    )
+    modpack_result_from(niv_mp_request("technic_result", json!({ "item": item })))
 }
 
 fn ftb_manifest_files(value: &Value) -> Vec<Map<String, Value>> {
-    value
-        .get("files")
-        .and_then(Value::as_array)
-        .map(|items| items.iter().filter_map(Value::as_object).cloned().collect())
+    niv_mp_request("ftb_manifest_files", json!({ "v": value }))
+        .ok()
+        .and_then(|item| {
+            item.as_array().map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(Value::as_object)
+                    .cloned()
+                    .collect()
+            })
+        })
         .unwrap_or_default()
 }
 
 fn ftb_manifest_destination(entry: &Map<String, Value>) -> Result<String, String> {
-    let path = text_value(entry.get("path").unwrap_or(&Value::Null)).replace('\\', "/");
-    let path = path.trim().to_owned();
-    let name = field_text(entry, &["name", "file_name", "filename"]).replace('\\', "/");
-    let name = name.trim().to_owned();
-    let mut combined = if !name.is_empty() && !path.is_empty() {
-        format!("{}/{}", path.trim_end_matches('/'), name)
-    } else {
-        format!("{}{}", path, name)
-    };
-    while let Some(stripped) = combined.strip_prefix("./") {
-        combined = stripped.to_owned();
-    }
-    if name.is_empty() && combined.ends_with('/') {
-        return Ok(String::new());
-    }
-    archive_destination(&combined)
+    let value = niv_mp_request("ftb_manifest_destination", json!({ "entry": entry }))?;
+    Ok(value.as_str().unwrap_or_default().to_owned())
 }
 
 fn merge_objects(base: &Map<String, Value>, overlay: &Map<String, Value>) -> Map<String, Value> {
-    let mut merged = base.clone();
-    for (key, value) in overlay {
-        merged.insert(key.clone(), value.clone());
-    }
-    merged
+    niv_mp_request("merge_objects", json!({ "base": base, "overlay": overlay }))
+        .ok()
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default()
 }
 
 // ------------------------------------------------------------- каталог ----
 
 fn modpack_sort_mode(sort_by: &str) -> Result<&'static str, String> {
-    match sort_by.trim().to_lowercase().as_str() {
-        "" | "relevance" => Ok("relevance"),
-        "downloads" => Ok("downloads"),
-        "newest" => Ok("newest"),
-        "updated" => Ok("updated"),
-        other => Err(format!("Неизвестный порядок сортировки модпаков: {other}")),
+    let text = niv_mp_request("modpack_sort_mode", json!({ "sort_by": sort_by }))?;
+    match text.as_str() {
+        Some("relevance") => Ok("relevance"),
+        Some("downloads") => Ok("downloads"),
+        Some("newest") => Ok("newest"),
+        Some("updated") => Ok("updated"),
+        _ => Ok("relevance"),
     }
 }
 
 fn modrinth_sort_index(sort_by: &str) -> Result<&'static str, String> {
-    modpack_sort_mode(sort_by).map_err(|error| error.replace("модпаков", "Modrinth"))
+    let text = niv_mp_request("modrinth_sort_index", json!({ "sort_by": sort_by }))?;
+    match text.as_str() {
+        Some("relevance") => Ok("relevance"),
+        Some("downloads") => Ok("downloads"),
+        Some("newest") => Ok("newest"),
+        Some("updated") => Ok("updated"),
+        _ => Ok("relevance"),
+    }
 }
 
 fn validate_provider_sort(kind: &str, sort_by: &str) -> Result<(), String> {
-    if kind == "technic" && sort_by == "newest" {
-        return Err(
-            "Каталог Technic не предоставляет дату создания модпака для сортировки по новизне"
-                .to_owned(),
-        );
-    }
-    Ok(())
+    niv_mp_request(
+        "validate_provider_sort",
+        json!({ "kind": kind, "sort_by": sort_by }),
+    )
+    .map(|_| ())
 }
 
 fn sort_modpack_results(results: &mut [ModpackResult], sort_by: &str) {
@@ -893,52 +844,44 @@ fn sort_modpack_results(results: &mut [ModpackResult], sort_by: &str) {
 }
 
 fn ftb_search_url(base_url: &str, query: &str, limit: i64) -> String {
-    format!(
-        "{}/modpack/search/{}?{}",
-        base_url.trim_end_matches('/'),
-        limit.max(1),
-        super::mods::form_urlencode(&[("term", query.trim().to_owned())]),
+    niv_mp_request(
+        "ftb_search_url",
+        json!({ "base_url": base_url, "query": query, "limit": limit }),
     )
+    .ok()
+    .and_then(|value| value.as_str().map(str::to_owned))
+    .unwrap_or_default()
 }
 
 fn ftb_listing_url(base_url: &str, sort_by: &str, limit: i64) -> Result<String, String> {
-    let route = match sort_by {
-        "downloads" => "modpack/popular/installs",
-        "updated" => "modpack/updated",
-        "relevance" => "modpack/featured",
-        "newest" => {
-            return Err(
-                "FTB API не предоставляет полный каталог, отсортированный по дате создания"
-                    .to_owned(),
-            )
-        }
-        other => {
-            return Err(format!(
-                "Неизвестный порядок сортировки модпаков FTB: {other}"
-            ))
-        }
-    };
-    Ok(format!(
-        "{}/{route}/{}",
-        base_url.trim_end_matches('/'),
-        limit.max(1)
-    ))
+    let value = niv_mp_request(
+        "ftb_listing_url",
+        json!({ "base_url": base_url, "sort_by": sort_by, "limit": limit }),
+    )?;
+    Ok(value.as_str().unwrap_or_default().to_owned())
 }
 
 fn ftb_pack_ids(value: &Value) -> Vec<String> {
-    value
-        .get("packs")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(text_value)
-        .filter(|id| !id.is_empty())
-        .collect()
+    niv_mp_request("ftb_pack_ids", json!({ "v": value }))
+        .ok()
+        .and_then(|item| {
+            item.as_array().map(|rows| {
+                rows.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
 }
 
 fn ftb_search_total(value: &Value, requested_count: usize) -> Option<i64> {
-    let count = ftb_pack_ids(value).len();
-    (count < requested_count).then_some(count as i64)
+    niv_mp_request(
+        "ftb_search_total",
+        json!({ "v": value, "requested": requested_count }),
+    )
+    .ok()
+    .and_then(|item| item.as_i64())
 }
 
 fn page_slice<T>(items: Vec<T>, offset: i64, limit: i64) -> Vec<T> {
@@ -1318,7 +1261,7 @@ impl ModpackProvider {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let total = value.get("total_hits").and_then(Value::as_i64);
+        let total = value.get("total_hits").and_then(|item| item.as_i64());
         self.last_total.set(total.filter(|value| *value >= 0));
         Ok(hits
             .iter()
@@ -3169,83 +3112,17 @@ fn validate_curseforge_compatibility(
     loader_version: Option<&str>,
     strict: bool,
 ) -> Result<Map<String, Value>, String> {
-    let Some(minecraft) = manifest.get("minecraft").filter(|value| value.is_object()) else {
-        return Ok(compatibility_payload("", "", "", Vec::new()));
-    };
-    let required_game = text_value(minecraft.get("version").unwrap_or(&Value::Null));
-    let selected_game = game_version.trim();
-
-    let loader_labels = ["forge", "fabric", "fabric-loader", "quilt", "neoforge"];
-    let mut required_loader = String::new();
-    let mut required_loader_version = String::new();
-    if let Some(mod_loaders) = minecraft.get("modLoaders").and_then(Value::as_array) {
-        let primary = mod_loaders
-            .iter()
-            .filter_map(Value::as_object)
-            .find(|item| {
-                item.get("primary")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-            })
-            .or_else(|| mod_loaders.iter().filter_map(Value::as_object).next());
-        if let Some(primary) = primary {
-            let identifier = text_value(primary.get("id").unwrap_or(&Value::Null));
-            let (family, version) = match identifier.split_once('-') {
-                Some((family, version)) => {
-                    (family.trim().to_lowercase(), version.trim().to_owned())
-                }
-                None => (identifier.trim().to_lowercase(), String::new()),
-            };
-            if !loader_labels.contains(&family.as_str()) {
-                let message = format!("Модпак требует незнакомый загрузчик «{identifier}»");
-                if strict {
-                    return Err(message);
-                }
-                return Ok(compatibility_payload(&required_game, "", "", vec![message]));
-            }
-            required_loader = if family == "fabric-loader" {
-                "fabric".to_owned()
-            } else {
-                family
-            };
-            required_loader_version = version;
-        }
-    }
-
-    let mut mismatches: Vec<String> = Vec::new();
-    if !required_game.is_empty() && !selected_game.is_empty() && required_game != selected_game {
-        mismatches.push(format!(
-            "Модпак требует Minecraft {required_game}; выбран Minecraft {selected_game}"
-        ));
-    }
-    let selected_loader = loader.trim().to_lowercase();
-    if !required_loader.is_empty()
-        && !selected_loader.is_empty()
-        && selected_loader != required_loader
-    {
-        let version_detail = if required_loader_version.is_empty() {
-            String::new()
-        } else {
-            format!(" версии {required_loader_version}")
-        };
-        mismatches.push(format!(
-            "Модпак требует загрузчик {required_loader}{version_detail}; выбран {selected_loader}"
-        ));
-    } else if !required_loader_version.is_empty() {
-        if let Some(selected) = loader_version.filter(|value| !value.trim().is_empty()) {
-            if selected.trim() != required_loader_version {
-                mismatches.push(format!(
-                    "Модпак требует {required_loader} {required_loader_version}; выбран {selected}"
-                ));
-            }
-        }
-    }
-    Ok(compatibility_payload(
-        &required_game,
-        &required_loader,
-        &required_loader_version,
-        mismatches,
-    ))
+    let value = niv_mp_request(
+        "validate_curseforge_compatibility",
+        json!({
+            "manifest": manifest,
+            "game_version": game_version,
+            "loader": loader,
+            "loader_version": loader_version,
+            "strict": strict,
+        }),
+    )?;
+    Ok(value.as_object().cloned().unwrap_or_default())
 }
 
 fn validate_mrpack_compatibility(
@@ -3255,90 +3132,17 @@ fn validate_mrpack_compatibility(
     loader_version: Option<&str>,
     strict: bool,
 ) -> Result<Map<String, Value>, String> {
-    let Some(dependencies) = index.get("dependencies").and_then(Value::as_object) else {
-        return Ok(compatibility_payload("", "", "", Vec::new()));
-    };
-
-    let required_game = text_value(dependencies.get("minecraft").unwrap_or(&Value::Null));
-    let selected_game = game_version.trim();
-    let mut mismatches: Vec<String> = Vec::new();
-    if !required_game.is_empty() && !selected_game.is_empty() && required_game != selected_game {
-        mismatches.push(format!(
-            "Модпак требует Minecraft {required_game}; выбран Minecraft {selected_game}"
-        ));
-    }
-
-    let dependency_loaders = [
-        ("fabric-loader", "fabric", "Fabric"),
-        ("forge", "forge", "Forge"),
-        ("neoforge", "neoforge", "NeoForge"),
-        ("quilt-loader", "quilt", "Quilt"),
-    ];
-    let required: Vec<(&str, &str, String)> = dependency_loaders
-        .iter()
-        .filter_map(|(dependency, family, label)| {
-            if let Some(value) = dependencies.get(*dependency) {
-                let version = text_value(value);
-                if !version.is_empty() {
-                    return Some((*family, *label, version));
-                }
-            }
-            None
-        })
-        .collect();
-    if required.len() > 1 {
-        let message = "Манифест модпака требует несколько несовместимых загрузчиков";
-        if strict {
-            return Err(message.to_owned());
-        }
-        return Ok(compatibility_payload(
-            &required_game,
-            "",
-            "",
-            vec![message.to_owned()],
-        ));
-    }
-    let (required_loader, loader_label, required_loader_version) = required
-        .first()
-        .map(|(family, label, version)| (*family, *label, version.clone()))
-        .unwrap_or(("", "", String::new()));
-    let selected_loader = loader.trim().to_lowercase();
-    if !required_loader.is_empty()
-        && !selected_loader.is_empty()
-        && selected_loader != required_loader
-    {
-        let version_detail = if required_loader_version.is_empty() {
-            String::new()
-        } else {
-            format!(" версии {required_loader_version}")
-        };
-        mismatches.push(format!(
-            "Модпак требует загрузчик {required_loader}{version_detail}; выбран {selected_loader}"
-        ));
-    }
-
-    if !required_loader_version.is_empty() {
-        if let Some(selected) = loader_version {
-            if selected.trim().is_empty() {
-                mismatches.push(format!(
-                    "Модпак требует {loader_label} версии {required_loader_version}; версия загрузчика не выбрана"
-                ));
-            } else if selected.trim() != required_loader_version {
-                mismatches.push(format!(
-                    "Модпак требует {loader_label} версии {required_loader_version}; выбрана версия {selected}"
-                ));
-            }
-        }
-    }
-    if !mismatches.is_empty() && strict {
-        return Err(mismatches.join("; "));
-    }
-    Ok(compatibility_payload(
-        &required_game,
-        &required_loader,
-        &required_loader_version,
-        mismatches,
-    ))
+    let value = niv_mp_request(
+        "validate_mrpack_compatibility",
+        json!({
+            "index": index,
+            "game_version": game_version,
+            "loader": loader,
+            "loader_version": loader_version,
+            "strict": strict,
+        }),
+    )?;
+    Ok(value.as_object().cloned().unwrap_or_default())
 }
 
 // ------------------------------------------------------- операции GUI -----
@@ -3818,7 +3622,7 @@ mod tests {
         let client = Arc::new(HttpClient::new(30, 1, "", None).expect("клиент"));
         let importer = ModpackImporter::new(client);
         let preview = importer.mod_preview_bytes(&content, "pack.mrpack").unwrap();
-        assert_eq!(preview.get("total").and_then(Value::as_i64), Some(2));
+        assert_eq!(preview.get("total").and_then(|item| item.as_i64()), Some(2));
         let mods = preview.get("mods").and_then(Value::as_array).unwrap();
         let names: Vec<&str> = mods
             .iter()

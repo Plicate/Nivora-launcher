@@ -44,7 +44,7 @@ import type {
   CloudFile,
   CloudStatus,
   CatalogSort,
-  RecordingStatus,
+  ClipBufferStatus, ClipSaveResult, RecordingStatus,
   ExternalInstanceCandidate,
   SecurityStatus,
   SkinProfile,
@@ -198,6 +198,10 @@ const fallbackSettings: SettingsInfo = {
     metrics_temperatures: true,
     system_metrics_display: 'overlay',
     show_chat: true,
+    clip_buffer_enabled: true,
+    clip_buffer_seconds: 60,
+    clip_length_seconds: 15,
+    hotkey_clip: 'F8',
   },
   backup_schedule: { enabled: false, interval_hours: 24, keep: 5, destination: 'local' },
   density: 'comfortable',
@@ -249,6 +253,7 @@ const fallbackState: AppState = {
     {
       name: 'vanilla-1-21',
       display_name: 'Vanilla 1.21.4',
+      running: true,
       description: 'Чистая игра без модов.',
       group: 'Ванилла',
       icon: '',
@@ -432,6 +437,9 @@ function requestTimeout(operation: string): number | undefined {
   if (operation === 'overlay_state') return 20000
   if (operation === 'recording_start' || operation === 'recording_stop') return 45000
   if (operation === 'recording_status') return 15000
+  if (operation === 'clip_buffer_start' || operation === 'clip_buffer_stop') return 45000
+  if (operation === 'clip_buffer_status') return 15000
+  if (operation === 'clip_save') return 30000
   if (operation === 'server_plugin_install' || operation === 'server_plugin_update' || operation === 'server_file_upload' || operation === 'server_upload_core' || operation === 'server_core_download' || operation === 'mods_update') return 10 * 60 * 1000
   if (operation === 'world_import_chunk' || operation === 'world_import_begin' || operation === 'world_import_cancel' || operation === 'mods_remove_files') return 2 * 60 * 1000
   if (operation === 'world_import_finish') return 20 * 60 * 1000
@@ -444,6 +452,8 @@ function requestTimeout(operation: string): number | undefined {
   // сравнение и автонастройка читают манифесты JAR двух каталогов
   if (operation === 'instance_compare') return 120000
   if (operation === 'instance_autotune') return 120000
+  // бенчмарк крутит процессор, память и растеризацию несколько секунд
+  if (operation === 'benchmark_run') return 30000
   // упаковка и проверка подписи могут занять время на больших проектах
   if (operation === 'plugin_dev_pack') return 120000
   if (operation === 'plugin_dev_verify') return 60000
@@ -500,6 +510,68 @@ async function invokeBackend<T>(body: Record<string, unknown>, timeout: number |
   }
 }
 
+export interface BenchmarkResult {
+  ok: boolean
+  at: number
+  instance: string
+  version: string
+  secs: number
+  autojoin: boolean
+  avg_fps: number
+  p1_low: number
+  min_fps: number
+  frames: number
+  cpu_avg?: number
+  rss_mb?: number
+  gpu_avg?: number
+  heap_peak?: number
+  gc_count?: number
+  gc_ms?: number
+  threads_max?: number
+  load_ms?: number
+  init_ms?: number
+  mods_loaded?: number
+  world_opened?: boolean
+  loader: string
+  verdict: string
+  degraded?: string
+  notes?: string[]
+}
+
+export interface BenchmarkStart {
+  started: boolean
+  run_id: string
+  autojoin: boolean
+  secs: number
+}
+
+export interface BenchmarkStatus {
+  running: boolean
+  run_id?: string
+  instance?: string
+  version?: string
+  stage?: string
+  detail?: string
+  elapsed?: number
+  secs?: number
+  autojoin?: boolean
+  fps?: number
+  fav?: number
+  cpu?: number
+  rss?: number
+  gpu?: number
+  heap?: number
+  samples?: Array<[number, number]>
+  result?: BenchmarkResult | null
+  error?: string | null
+}
+
+export interface BenchmarkComparison {
+  a: BenchmarkResult
+  b: BenchmarkResult
+  delta: Record<string, number>
+}
+
 async function request<T>(operation: string, payload: Record<string, unknown> = {}, signal?: AbortSignal, requestedOperationId?: string): Promise<T> {
   if (signal?.aborted) throw abortError()
   const id = requestedOperationId ?? operationId()
@@ -525,7 +597,6 @@ async function request<T>(operation: string, payload: Record<string, unknown> = 
   }
 }
 
-// данные тем для предпросмотра
 const mockThemes: LauncherThemePreset[] = []
 
 // текстуры граней для предпросмотра собираются в blockIcon.ts
@@ -583,7 +654,6 @@ function mockIsoBlocks(): InstanceIconBlock[] {
   return mockBlockCache
 }
 
-// виртуальная файловая система для предпросмотра
 const MOCK_FS_ROOT = '/home/player'
 function encodeBytesBase64(bytes: Uint8Array): string {
   let binary = ''
@@ -660,7 +730,6 @@ function mockFsBrowse(path?: string): FileBrowserListing {
   }
 }
 
-// данные каталога для предпросмотра
 const MOCK_MODRINTH_HITS: ModResult[] = [
   { project_id: 'cloth-config', title: 'Cloth Config API', author: 'shedaniel', description: 'Configuration Library for Minecraft Mods', downloads: 183927705, follows: 1264, categories: ['fabric', 'forge', 'neoforge', 'library'], display_categories: ['library'], client_side: 'required', server_side: 'required', project_type: 'mod' },
   { project_id: 'falling-leaves', title: 'Falling Leaves', author: 'Fourmisain', description: 'Adds a neat little particle effect to leaf blocks', downloads: 28110533, follows: 5892, categories: ['decoration', 'fabric'], display_categories: ['decoration'], client_side: 'required', server_side: 'unsupported', project_type: 'mod' },
@@ -1245,6 +1314,7 @@ async function mockRequest<T>(operation: string, payload: Record<string, unknown
   if (operation === 'instance_compare') throw new Error('Сравнение экземпляров доступно только в desktop launcher: браузерный preview не читает каталоги сборок')
   if (operation === 'instance_port_changes') throw new Error('Перенос правок доступен только в desktop launcher')
   if (operation === 'instance_autotune') throw new Error('Автонастройка доступна только в desktop launcher')
+  if (operation.startsWith('benchmark_')) throw new Error('Бенчмарк доступен только в desktop launcher')
   if (operation === 'plugin_dev_init' || operation === 'plugin_dev_lint' || operation === 'plugin_dev_pack' || operation === 'plugin_dev_verify' || operation === 'plugin_dev_keypair') {
     throw new Error('Инструменты автора плагинов доступны только в desktop launcher')
   }
@@ -1432,6 +1502,10 @@ export const bridge = {
   recordingStart: (instanceName: string) => request<RecordingStatus>('recording_start', { instance_name: instanceName }),
   recordingStop: () => request<RecordingStatus>('recording_stop'),
   recordingStatus: () => request<RecordingStatus>('recording_status'),
+  clipBufferStart: (instanceName: string) => request<ClipBufferStatus>('clip_buffer_start', { instance_name: instanceName }),
+  clipBufferStop: () => request<ClipBufferStatus>('clip_buffer_stop'),
+  clipBufferStatus: () => request<ClipBufferStatus>('clip_buffer_status'),
+  clipSave: () => request<ClipSaveResult>('clip_save'),
   bedrockCancelStoreLogin: (name: string) => request<{ stopped: boolean }>('bedrock_store_login_cancel', { name }),
   bedrockStop: (name: string) => request<{ stopped: boolean }>('bedrock_stop', { name }),
   instanceGroups: () => request<{ groups: string[] }>('instance_groups'),
@@ -1495,6 +1569,11 @@ export const bridge = {
     request<InstancePortResult>('instance_port_changes', { source, target, items }),
   instanceAutotune: (name: string, apply = false, fpsCap = 0, mode: AutotuneMode = 'balanced') =>
     request<AutotuneResult>('instance_autotune', { name, apply, fps_cap: fpsCap, mode }),
+  benchmarkRun: (name: string, secs = 120) => request<BenchmarkStart>('benchmark_run', { name, secs }),
+  benchmarkStatus: () => request<BenchmarkStatus>('benchmark_status', {}),
+  benchmarkHistory: () => request<BenchmarkResult[]>('benchmark_history', {}),
+  benchmarkCompare: (a = '', b = '') => request<BenchmarkComparison>('benchmark_compare', { a, b }),
+  benchmarkCancel: () => request<{ cancelled: boolean }>('benchmark_cancel', {}),
   instancePins: (name: string) => request<{ pins: InstancePin[] }>('instance_pins_get', { name }),
   instancePinToggle: (name: string, kind: InstancePin['kind'], value: string) =>
     request<{ pinned: boolean; pins: InstancePin[] }>('instance_pin_toggle', { name, kind, value }),
@@ -1628,7 +1707,7 @@ export const bridge = {
   pluginApiOpenExternal: (pluginId: string, url: string, signal?: AbortSignal) => request<{ opened: boolean }>('plugin_api_open_external', { plugin_id: pluginId, url }, signal),
   openExternal: (url: string, signal?: AbortSignal) => request<{ opened: boolean }>('open_external', { url }, signal),
   checkRemoteRelease: (signal?: AbortSignal) => request<RemoteReleaseInfo>('check_remote_release', {}, signal),
-  installRemoteRelease: (payload: { url: string; signature_url: string; version?: string }, signal?: AbortSignal) =>
+  installRemoteRelease: (payload: { url: string; sha256: string; version?: string }, signal?: AbortSignal) =>
     request<{ installed: boolean; version: string }>('install_remote_release', payload, signal),
   pluginApiFilesList: (pluginId: string, scope: 'plugin' | 'instance' | 'launcher-root-readonly', directory = '', instanceName = '', signal?: AbortSignal) =>
     request<{ files: PluginFileInfo[] }>('plugin_api_files_list', { plugin_id: pluginId, scope, directory, instance_name: instanceName }, signal),

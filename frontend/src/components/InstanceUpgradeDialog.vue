@@ -442,7 +442,7 @@ function modTitle(entry: InstanceUpgradeMod): string {
   font-weight: 650;
 }
 .upg-hint {
-  color: var(--muted, inherit);
+  color: var(--muted);
   font-size: 11.5px;
 }
 .upg-body {
@@ -471,7 +471,7 @@ function modTitle(entry: InstanceUpgradeMod): string {
   font-weight: 600;
 }
 .upg-field-help {
-  color: var(--muted, inherit);
+  color: var(--muted);
   font-size: 11.5px;
 }
 .upg-check {
@@ -511,11 +511,11 @@ function modTitle(entry: InstanceUpgradeMod): string {
   gap: 2px;
 }
 .upg-check small {
-  color: var(--muted, inherit);
+  color: var(--muted);
 }
 .upg-note {
   margin: 0;
-  color: var(--muted, inherit);
+  color: var(--muted);
   font-size: 12px;
   line-height: 1.45;
 }
@@ -541,7 +541,7 @@ function modTitle(entry: InstanceUpgradeMod): string {
   font-size: 14px;
 }
 .upg-route-side small {
-  color: var(--muted, inherit);
+  color: var(--muted);
   font-size: 11px;
 }
 .upg-direction {
@@ -551,15 +551,15 @@ function modTitle(entry: InstanceUpgradeMod): string {
   font-size: 11.5px;
   font-weight: 600;
   border: 1px solid var(--ds-border);
-  color: var(--muted, inherit);
+  color: var(--muted);
 }
 .upg-direction--upgrade {
   color: var(--success, var(--accent, inherit));
   border-color: var(--success, var(--accent, var(--ds-border)));
 }
 .upg-direction--downgrade {
-  color: var(--danger, #e5484d);
-  border-color: var(--danger, #e5484d);
+  color: var(--danger);
+  border-color: var(--danger);
 }
 .upg-grid {
   display: grid;
@@ -580,13 +580,13 @@ function modTitle(entry: InstanceUpgradeMod): string {
   align-items: center;
   gap: 6px;
   font-size: 11.5px;
-  color: var(--muted, inherit);
+  color: var(--muted);
 }
 .upg-tile strong {
   font-size: 14px;
 }
 .upg-tile small {
-  color: var(--muted, inherit);
+  color: var(--muted);
   font-size: 11px;
   line-height: 1.35;
 }
@@ -616,7 +616,7 @@ function modTitle(entry: InstanceUpgradeMod): string {
   border: 1px solid var(--ds-border);
 }
 .upg-list-block--bad {
-  border-color: var(--danger, #e5484d);
+  border-color: var(--danger);
 }
 .upg-list-block--warn {
   border-color: var(--warning, var(--ds-border));
@@ -640,7 +640,7 @@ function modTitle(entry: InstanceUpgradeMod): string {
   font-size: 12.5px;
 }
 .upg-list small {
-  color: var(--muted, inherit);
+  color: var(--muted);
   font-size: 11px;
 }
 .upg-steps {
@@ -669,7 +669,7 @@ function modTitle(entry: InstanceUpgradeMod): string {
   gap: 2px;
 }
 .upg-done-head small {
-  color: var(--muted, inherit);
+  color: var(--muted);
 }
 .upg-done-grid {
   display: grid;

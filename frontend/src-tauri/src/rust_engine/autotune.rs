@@ -1,7 +1,5 @@
-use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
 
 use super::config;
 use super::hardware::{GpuClass, HardwareProfile, Tier};
@@ -9,6 +7,159 @@ use super::instance_manifest::build_manifest;
 use super::instance_workspace::InstanceWorkspace;
 use super::instances::InstanceStore;
 use super::runtime;
+
+// решающее ядро автонастройки живёт в C++: нативные экспорты ниже
+#[repr(C)]
+struct NivAtStr {
+    ptr: *const u8,
+    len: usize,
+}
+
+fn niv_at_str(text: &str) -> NivAtStr {
+    NivAtStr {
+        ptr: text.as_ptr(),
+        len: text.len(),
+    }
+}
+
+#[repr(C)]
+struct NivAtPair {
+    key: NivAtStr,
+    kind: u8,
+    ival: i64,
+    sval: NivAtStr,
+}
+
+#[repr(C)]
+struct NivAtMod {
+    mod_id: NivAtStr,
+    name: NivAtStr,
+}
+
+extern "C" {
+    fn niv_at_version_major(version: NivAtStr) -> i64;
+    fn niv_at_required_java(version: NivAtStr) -> i64;
+    fn niv_at_classify(mods: *const NivAtMod, count: usize, out: *mut u8, cap: usize) -> i32;
+    fn niv_at_memory_profile(
+        system_total_kib: i64,
+        gpu_class: u8,
+        tier: u8,
+        gpu_discrete: i32,
+        share: *mut f64,
+        step: *mut i64,
+    );
+    fn niv_at_allowed_tokens(key: NivAtStr, out: *mut u8, cap: usize) -> i32;
+    fn niv_at_format_option_float(value: f64, out: *mut u8, cap: usize) -> i32;
+    fn niv_at_estimate_heap(
+        stats: *const NivAtPair,
+        stats_n: usize,
+        total_kib: i64,
+        has_mods: i32,
+        mods: *const NivAtMod,
+        mods_n: usize,
+        has_options: i32,
+        options: *const NivAtPair,
+        options_n: usize,
+        gpu_class: u8,
+        tier: u8,
+        gpu_discrete: i32,
+    ) -> i64;
+    fn niv_at_options(
+        options: *const NivAtPair,
+        options_n: usize,
+        gpu_class: u8,
+        cpu_cores: i64,
+        display_hz: i64,
+        display_w: i64,
+        display_h: i64,
+        shader_packs: i64,
+        fps_cap: i64,
+        version: NivAtStr,
+        mode: u8,
+        out: *mut u8,
+        cap: usize,
+    ) -> i32;
+    fn niv_at_safe(
+        options: *const NivAtPair,
+        options_n: usize,
+        key: NivAtStr,
+        value: NivAtStr,
+    ) -> i32;
+    fn niv_at_clamp_xms(
+        args: *const NivAtStr,
+        n: usize,
+        max_heap_kib: i64,
+        default_kib: i64,
+        out: *mut u8,
+        cap: usize,
+    ) -> i32;
+    fn niv_at_clamp_one(
+        arg: NivAtStr,
+        max_heap_kib: i64,
+        default_kib: i64,
+        out: *mut u8,
+        cap: usize,
+    ) -> i32;
+}
+
+fn niv_at_pairs(map: &Map<String, Value>) -> Vec<NivAtPair> {
+    map.iter()
+        .map(|(key, value)| {
+            let text = value.as_str();
+            NivAtPair {
+                key: niv_at_str(key),
+                kind: match value {
+                    Value::Null => 0,
+                    Value::Bool(_) => 1,
+                    Value::Number(number) => {
+                        if number.as_i64().is_some() {
+                            2
+                        } else {
+                            3
+                        }
+                    }
+                    Value::String(_) => 4,
+                    _ => 5,
+                },
+                ival: value.as_i64().unwrap_or(0),
+                sval: NivAtStr {
+                    ptr: text.map(|text| text.as_ptr()).unwrap_or(std::ptr::null()),
+                    len: text.map(|text| text.len()).unwrap_or(0),
+                },
+            }
+        })
+        .collect()
+}
+
+fn niv_at_mod_list(mods: Option<&BTreeMap<String, Value>>) -> (Vec<(String, String)>, bool) {
+    match mods {
+        None => (Vec::new(), false),
+        Some(map) => (
+            map.values()
+                .map(|entry| {
+                    (
+                        entry
+                            .get("mod_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        entry
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                    )
+                })
+                .collect(),
+            true,
+        ),
+    }
+}
+
+fn niv_at_read_out(buffer: &[u8]) -> Option<&str> {
+    let end = buffer.iter().position(|byte| *byte == 0)?;
+    std::str::from_utf8(&buffer[..end]).ok()
+}
 
 // пороги в МиБ: минимум для ванильлы, шаг на мод, потолки
 const MIN_HEAP_MIB: i64 = 1024;
@@ -163,40 +314,13 @@ impl TuneMode {
     }
 }
 
-fn version_regex() -> &'static Regex {
-    static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| Regex::new(r"1\.(\d+)(?:\.(\d+))?").unwrap())
+pub(crate) fn required_java_major(minecraft_version: &str) -> i64 {
+    unsafe { niv_at_required_java(niv_at_str(minecraft_version)) }
 }
 
 fn minecraft_major(version: &str) -> Option<i64> {
-    version_regex()
-        .captures(version)
-        .and_then(|captures| captures.get(1))
-        .and_then(|group| group.as_str().parse::<i64>().ok())
-}
-
-fn minecraft_minor(version: &str) -> i64 {
-    version_regex()
-        .captures(version)
-        .and_then(|captures| captures.get(2))
-        .and_then(|group| group.as_str().parse::<i64>().ok())
-        .unwrap_or(0)
-}
-
-pub(crate) fn required_java_major(minecraft_version: &str) -> i64 {
-    let Some(major) = minecraft_major(minecraft_version) else {
-        return 17;
-    };
-    if major >= 21 || (major == 20 && minecraft_minor(minecraft_version) >= 5) {
-        return 21;
-    }
-    if major >= 18 {
-        return 17;
-    }
-    if major == 17 {
-        return 16;
-    }
-    8
+    let major = unsafe { niv_at_version_major(niv_at_str(version)) };
+    (major >= 0).then_some(major)
 }
 
 #[derive(Default)]
@@ -210,43 +334,52 @@ pub(crate) struct ModBuckets {
 /// раскладывает моды по весовым категориям: perf/shader/worldgen/heavy
 fn classify_mods(mods: Option<&BTreeMap<String, Value>>) -> ModBuckets {
     let mut buckets = ModBuckets::default();
-    let Some(mods) = mods else {
+    let (list, _) = niv_at_mod_list(mods);
+    let entries: Vec<NivAtMod> = list
+        .iter()
+        .map(|(mod_id, name)| NivAtMod {
+            mod_id: niv_at_str(mod_id),
+            name: niv_at_str(name),
+        })
+        .collect();
+    let mut out = vec![0u8; 65536];
+    let rc =
+        unsafe { niv_at_classify(entries.as_ptr(), entries.len(), out.as_mut_ptr(), out.len()) };
+    if rc != 0 {
+        return buckets;
+    }
+    let Some(text) = niv_at_read_out(&out) else {
         return buckets;
     };
-    for entry in mods.values() {
-        let normalize = |value: &str| value.to_lowercase().replace(['-', ' '], "_");
-        let mod_id = normalize(
-            entry
-                .get("mod_id")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-        );
-        let name = normalize(
-            entry
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-        );
-        let probe = format!("{mod_id} {name}");
-        let label = if mod_id.is_empty() {
-            name.clone()
-        } else {
-            mod_id.clone()
-        };
-        if PERF_MOD_IDS.iter().any(|token| probe.contains(token)) {
-            buckets.perf.push(label.clone());
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return buckets;
+    };
+    if let Some(items) = value.get("perf").and_then(Value::as_array) {
+        for item in items {
+            if let Some(text) = item.as_str() {
+                buckets.perf.push(text.to_owned());
+            }
         }
-        if SHADER_MOD_IDS.iter().any(|token| probe.contains(token)) {
-            buckets.shader.push(label.clone());
+    }
+    if let Some(items) = value.get("shader").and_then(Value::as_array) {
+        for item in items {
+            if let Some(text) = item.as_str() {
+                buckets.shader.push(text.to_owned());
+            }
         }
-        if WORLDGEN_MOD_IDS.iter().any(|token| probe.contains(token)) {
-            buckets.worldgen.push(label.clone());
+    }
+    if let Some(items) = value.get("worldgen").and_then(Value::as_array) {
+        for item in items {
+            if let Some(text) = item.as_str() {
+                buckets.worldgen.push(text.to_owned());
+            }
         }
-        if HEAVY_CONTENT_MOD_IDS
-            .iter()
-            .any(|token| probe.contains(token))
-        {
-            buckets.heavy.push(label);
+    }
+    if let Some(items) = value.get("heavy").and_then(Value::as_array) {
+        for item in items {
+            if let Some(text) = item.as_str() {
+                buckets.heavy.push(text.to_owned());
+            }
         }
     }
     buckets
@@ -276,27 +409,19 @@ fn option_i64(options: &Map<String, Value>, key: &str) -> i64 {
 /// доля памяти системе и шаг кучи; слабое железо, малый объём ОЗУ и встроенная
 /// графика оставляют системе больше памяти
 fn memory_profile(system_total_kib: i64, hardware: &HardwareProfile) -> (f64, i64) {
-    let total_mib = system_total_kib / 1024;
-    let low_memory = total_mib > 0 && total_mib <= MOBILE_TOTAL_MIB;
-    let shared_memory = !hardware.gpu_discrete || hardware.gpu_class <= GpuClass::Entry;
-    if low_memory || hardware.tier == Tier::Low || shared_memory {
-        (MOBILE_SYSTEM_MEMORY_SHARE, MOBILE_HEAP_STEP_MIB)
-    } else {
-        (SYSTEM_MEMORY_SHARE, HEAP_STEP_MIB)
+    let mut share = 0.0f64;
+    let mut step = 0i64;
+    unsafe {
+        niv_at_memory_profile(
+            system_total_kib,
+            hardware.gpu_class as u8,
+            hardware.tier as u8,
+            hardware.gpu_discrete as i32,
+            &mut share,
+            &mut step,
+        );
     }
-}
-
-/// система и видеодрайвер тоже живут в ОЗУ: у встроенной графики резервируется
-/// до 4 ГиБ под кадровые буферы, у дискретной хватает 2 ГиБ на ОС
-fn system_reserve_mib(hardware: &HardwareProfile, total_mib: i64) -> i64 {
-    if total_mib <= 0 {
-        return 0;
-    }
-    if hardware.gpu_discrete {
-        2048.min(total_mib / 4)
-    } else {
-        (2048 + (total_mib / 4).min(4096)).min(total_mib / 2)
-    }
+    (share, step)
 }
 
 /// профиль применяется на любом устройстве с объёмом ОЗУ до 6 ГиБ
@@ -306,6 +431,7 @@ fn is_low_memory(system_total_kib: i64) -> bool {
 }
 
 /// расчёт кучи по содержимому сборки и железу
+/// расчёт кучи по содержимому сборки и железу
 pub(crate) fn estimate_heap_mib(
     stats: &Map<String, Value>,
     system_total_kib: i64,
@@ -313,56 +439,34 @@ pub(crate) fn estimate_heap_mib(
     options: Option<&Map<String, Value>>,
     hardware: &HardwareProfile,
 ) -> i64 {
-    let mods_count = stat_i64(stats, "mod_count");
-    let classes = stat_i64(stats, "class_count");
-    let shaders = stat_i64(stats, "shader_count");
-    let mut heap = VANILLA_HEAP_MIB;
-    heap += mods_count * HEAP_PER_MOD_MIB;
-    heap += (classes / 1000) * HEAP_PER_1000_CLASSES_MIB;
-    if shaders > 0 {
-        heap += SHADER_HEAP_MIB;
+    let stat_pairs = niv_at_pairs(stats);
+    let (mod_list, has_mods) = niv_at_mod_list(mods);
+    let mod_entries: Vec<NivAtMod> = mod_list
+        .iter()
+        .map(|(mod_id, name)| NivAtMod {
+            mod_id: niv_at_str(mod_id),
+            name: niv_at_str(name),
+        })
+        .collect();
+    let option_pairs = options.map(niv_at_pairs);
+    unsafe {
+        niv_at_estimate_heap(
+            stat_pairs.as_ptr(),
+            stat_pairs.len(),
+            system_total_kib,
+            has_mods as i32,
+            mod_entries.as_ptr(),
+            mod_entries.len(),
+            option_pairs.is_some() as i32,
+            option_pairs
+                .as_ref()
+                .map_or(std::ptr::null(), |pairs| pairs.as_ptr()),
+            option_pairs.as_ref().map_or(0, |pairs| pairs.len()),
+            hardware.gpu_class as u8,
+            hardware.tier as u8,
+            hardware.gpu_discrete as i32,
+        )
     }
-    // драйвер GPU держит буферы в нативной памяти, но JVM резервирует место
-    // под вызовы нативной графики: чем мощнее карта и больше VRAM, тем больше
-    // одновременных текстур и мешей она тянет
-    heap += match hardware.gpu_class {
-        GpuClass::Software => 512,
-        GpuClass::Entry => 256,
-        GpuClass::Mid => 256,
-        GpuClass::High => 384,
-        GpuClass::Enthusiast => 512,
-    };
-    // категорийные веса: генерация мира и крупный контент держат больше
-    // объектов в памяти, чем "средний" мод
-    if let Some(mods) = mods {
-        let buckets = classify_mods(Some(mods));
-        heap += buckets.worldgen.len().min(4) as i64 * 256;
-        heap += buckets.heavy.len().min(4) as i64 * 384;
-    }
-    if let Some(options) = options {
-        // если пользователь держит дистанции выше профиля железа, память под них
-        // всё равно нужна: чанки и тики живут в куче
-        let render_distance = option_i64(options, "renderDistance");
-        if render_distance > RENDER_DISTANCE_FREE {
-            heap += (render_distance - RENDER_DISTANCE_FREE) * RENDER_DISTANCE_HEAP_STEP_MIB;
-        }
-        let simulation_distance = option_i64(options, "simulationDistance");
-        if simulation_distance > SIMULATION_DISTANCE_FREE {
-            heap += (simulation_distance - SIMULATION_DISTANCE_FREE)
-                * SIMULATION_DISTANCE_HEAP_STEP_MIB;
-        }
-    }
-    let (share, step_mib) = memory_profile(system_total_kib, hardware);
-    let total_mib = system_total_kib / 1024;
-    if total_mib > 0 {
-        let share_cap = (total_mib as f64 * share) as i64;
-        let reserve_cap = total_mib - system_reserve_mib(hardware, total_mib);
-        let cap = share_cap.min(reserve_cap);
-        heap = heap.min(cap.max(MIN_HEAP_MIB));
-    }
-    heap = heap.clamp(MIN_HEAP_MIB, MAX_HEAP_MIB);
-    // округляем вверх до ближайшего шага, чтобы получить удобное для JVM значение
-    ((heap + step_mib - 1) / step_mib) * step_mib
 }
 
 /// ограничивает рекомендацию доступной памятью Linux
@@ -452,179 +556,24 @@ fn bounded_numeric_option(
     (min..=max).contains(&value).then_some(value)
 }
 
-fn option_text<'a>(options: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
-    options.get(key)?.as_str().map(str::trim)
-}
-
-fn bounded_float_option(
-    options: &Map<String, Value>,
-    key: &str,
-    min: f64,
-    max: f64,
-) -> Option<f64> {
-    let raw = option_text(options, key)?;
-    let value = raw.parse::<f64>().ok()?;
-    (value.is_finite() && (min..=max).contains(&value)).then_some(value)
-}
-
-fn push_text_change(
-    changes: &mut BTreeMap<String, String>,
-    options: &Map<String, Value>,
-    key: &str,
-    value: &str,
-) {
-    if option_text(options, key) != Some(value) {
-        changes.insert(key.to_owned(), value.to_owned());
-    }
-}
-
-/// ставит числовую настройку, только если ключ уже есть в options.txt
-fn set_numeric(
-    changes: &mut BTreeMap<String, String>,
-    options: &Map<String, Value>,
-    key: &str,
-    min: i64,
-    max: i64,
-    target: i64,
-) {
-    if let Some(current) = bounded_numeric_option(options, key, min, max) {
-        if current != target {
-            changes.insert(key.to_owned(), target.to_string());
-        }
-    }
-}
-
 /// дробное значение в том виде, как его пишет игра: 1.0, 0.5, 0.75
 fn format_option_float(value: f64) -> String {
-    let one_decimal = format!("{value:.1}");
-    if (one_decimal.parse::<f64>().unwrap_or(value) - value).abs() < f64::EPSILON {
-        one_decimal
-    } else {
-        // 0.75 и подобные требуют двух знаков, иначе теряется смысл
-        let two = format!("{value:.2}");
-        two.trim_end_matches('0').to_owned()
-    }
-}
-
-/// ставит дробную настройку (Minecraft пишет их как "1.0", "0.5" и т.п.)
-fn set_float(
-    changes: &mut BTreeMap<String, String>,
-    options: &Map<String, Value>,
-    key: &str,
-    min: f64,
-    max: f64,
-    target: f64,
-) {
-    if bounded_float_option(options, key, min, max).is_some() {
-        let text = format_option_float(target);
-        if option_text(options, key) != Some(text.as_str()) {
-            changes.insert(key.to_owned(), text);
-        }
-    }
-}
-
-/// к какому типу значения игра готова: тип берём из того, что уже лежит в файле
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ValueKind {
-    /// 0..=N — целое число в диапазоне
-    Integer,
-    /// true/false
-    Boolean,
-    /// число с плавающей точкой в узком диапазоне
-    Float,
-    /// фиксированный словарь значений
-    Enum,
-}
-
-/// какие ключи вообще существуют в options.txt и какого они типа
-fn value_kind_for(key: &str) -> Option<ValueKind> {
-    match key {
-        "renderDistance" | "simulationDistance" | "maxFps" | "mipmapLevels"
-        | "biomeBlendRadius" | "guiScale" | "chatLineSpacing" | "chatHeightFocused"
-        | "glDebugVerbosity" => Some(ValueKind::Integer),
-        "ao" | "entityShadows" | "vsync" | "enableVsync" | "pauseOnLostFocus" | "renderClouds" => {
-            Some(ValueKind::Boolean)
-        }
-        "entityDistanceScaling" | "chatOpacity" | "textBackgroundOpacity" | "screenEffectScale" => {
-            Some(ValueKind::Float)
-        }
-        "particles" | "graphicsMode" | "cloudStatus" | "clouds" => Some(ValueKind::Enum),
-        _ => None,
-    }
-}
-
-/// законный диапазон целого значения; уже сохранённое значение расширяет
-/// диапазон вверх, потому что игра его приняла
-fn integer_limit(key: &str) -> i64 {
-    match key {
-        "renderDistance" | "simulationDistance" => 32,
-        "maxFps" => 10_000,
-        "mipmapLevels" => 4,
-        "biomeBlendRadius" => 7,
-        "guiScale" => 4,
-        "chatLineSpacing" | "chatHeightFocused" => 2,
-        "glDebugVerbosity" => 5,
-        _ => 1_000_000,
-    }
-}
-
-/// допустимые значения перечислений: и новые числовые форматы, и старые
-/// текстовые — конвертацию между форматами автонастройка не делает
-fn allowed_tokens(key: &str) -> &'static [&'static str] {
-    match key {
-        "particles" => &["0", "1", "2", "minimal", "decreased", "all"],
-        "graphicsMode" => &["0", "1", "2", "fast", "fancy", "fabulous"],
-        "cloudStatus" => &["0", "1", "2", "3", "true", "false", "fast"],
-        "clouds" => &["true", "false", "fast"],
-        _ => &[],
-    }
-}
-
-/// числовая и текстовая формы одного и того же параметра несовместимы:
-/// игра, хранящая `cloudStatus:fast`, значение `0` может понять неверно
-fn same_shape(current: &str, value: &str) -> bool {
-    digits_only(current) == digits_only(value)
-}
-
-fn digits_only(text: &str) -> bool {
-    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+    let mut out = vec![0u8; 64];
+    unsafe { niv_at_format_option_float(value, out.as_mut_ptr(), out.len()) };
+    niv_at_read_out(&out).unwrap_or_default().to_owned()
 }
 
 /// проверяет, что значение безопасно писать в options.txt: ключ известен,
 /// тип совпадает с тем, что игра уже использует, значение в законном диапазоне
 pub(crate) fn option_value_is_safe(options: &Map<String, Value>, key: &str, value: &str) -> bool {
-    let Some(kind) = value_kind_for(key) else {
-        // незнакомый ключ не пишем никогда: чужая строка в options.txt не даёт
-        // пользы, а риск записи мусора в файл игры вполне реален
-        return false;
-    };
-    let Some(current) = option_text(options, key) else {
-        return false;
-    };
-    match kind {
-        ValueKind::Integer => {
-            if !digits_only(value) || !digits_only(current) {
-                return false;
-            }
-            match (value.parse::<i64>(), current.parse::<i64>()) {
-                (Ok(new), Ok(old)) => new >= 0 && new <= integer_limit(key).max(old),
-                _ => false,
-            }
-        }
-        ValueKind::Boolean => {
-            matches!(value, "true" | "false") && matches!(current, "true" | "false")
-        }
-        ValueKind::Float => match (value.parse::<f64>(), current.parse::<f64>()) {
-            (Ok(new), Ok(old)) => new.is_finite() && (0.0..=5.0).contains(&new) && old.is_finite(),
-            _ => false,
-        },
-        ValueKind::Enum => {
-            let allowed = allowed_tokens(key);
-            if allowed.is_empty() {
-                return false;
-            }
-            same_shape(current, value) && allowed.contains(&value) && allowed.contains(&current)
-        }
+    let option_pairs = niv_at_pairs(options);
+    unsafe {
+        niv_at_safe(
+            option_pairs.as_ptr(),
+            option_pairs.len(),
+            niv_at_str(key),
+            niv_at_str(value),
+        ) == 1
     }
 }
 
@@ -639,369 +588,42 @@ pub(crate) fn recommended_minecraft_options(
     minecraft_version: &str,
     mode: TuneMode,
 ) -> BTreeMap<String, String> {
-    let Some(version) = minecraft_major(minecraft_version) else {
-        return BTreeMap::new();
+    let option_pairs = niv_at_pairs(options);
+    let mut out = vec![0u8; 65536];
+    let rc = unsafe {
+        niv_at_options(
+            option_pairs.as_ptr(),
+            option_pairs.len(),
+            hardware.gpu_class as u8,
+            hardware.cpu_cores,
+            hardware.display_hz,
+            hardware.display_width,
+            hardware.display_height,
+            shader_packs,
+            fps_cap,
+            niv_at_str(minecraft_version),
+            mode as u8,
+            out.as_mut_ptr(),
+            out.len(),
+        )
     };
-    let class = hardware.gpu_class;
-    let weak = class <= GpuClass::Entry;
-    let software = class == GpuClass::Software;
-    let strong = class >= GpuClass::High;
-    let shaders = shader_packs > 0;
-    let quality = mode == TuneMode::Quality;
-    let perf = mode == TuneMode::Performance;
     let mut changes = BTreeMap::new();
-
-    // ---------- дистанции: потолок задаёт железо, режим сдвигает цель ----------
-    if version >= 5 {
-        let mut target = hardware.render_distance_target() + mode.render_delta();
-        if quality && !shaders {
-            // качество без шейдеров может позволить верхнюю границу класса
-            target = target.max(hardware.render_distance_ceiling() - i64::from(weak));
-        }
-        // шейдеры стоят кадров: в оптимизации урезаем сильнее
-        if shaders {
-            target -= if perf { 4 } else { 2 };
-        }
-        let target = target
-            .clamp(4, hardware.render_distance_ceiling().max(4))
-            .max(4);
-        if let Some(current) = bounded_numeric_option(options, "renderDistance", 2, 1024) {
-            if current > target {
-                push_text_change(&mut changes, options, "renderDistance", &target.to_string());
-            } else if current < target {
-                // поднимаем, но не больше чем на 4 чанка за прогон
-                let raised = (current + 4).min(target);
-                push_text_change(&mut changes, options, "renderDistance", &raised.to_string());
-            }
-        }
-    }
-
-    // симуляция: тики сущностей и редстоуна — это потоки CPU
-    let render_after = changes
-        .get("renderDistance")
-        .and_then(|value| value.parse::<i64>().ok())
-        .or_else(|| bounded_numeric_option(options, "renderDistance", 2, 1024))
-        .unwrap_or(hardware.render_distance_target());
-    if version >= 18 {
-        let target = (hardware.simulation_distance_ceiling() + mode.simulation_delta())
-            .clamp(4, render_after.max(4));
-        if let Some(current) = bounded_numeric_option(options, "simulationDistance", 2, 1024) {
-            if current > target {
-                push_text_change(
-                    &mut changes,
-                    options,
-                    "simulationDistance",
-                    &target.to_string(),
-                );
-            } else if current < target {
-                let raised = (current + 4).min(target);
-                push_text_change(
-                    &mut changes,
-                    options,
-                    "simulationDistance",
-                    &raised.to_string(),
-                );
-            }
-        }
-    }
-
-    if version < 5 {
+    if rc != 0 {
         return changes;
     }
-
-    // ---------- ядро картинки: качество/оптимизация решают по-разному ----------
-    // лимит FPS: выше частоты экрана кадры не показываются
-    let refresh = if fps_cap > 0 {
-        fps_cap.clamp(24, 480)
-    } else {
-        hardware.fps_target().unwrap_or(0)
+    let Some(text) = niv_at_read_out(&out) else {
+        return changes;
     };
-    if refresh > 0 {
-        match bounded_numeric_option(options, "maxFps", 0, 10_000) {
-            // безлимит на слабом железе — гарантированные рывки и нагрев,
-            // на мощном это осознанный выбор пользователя
-            Some(0) if weak || perf => {
-                push_text_change(&mut changes, options, "maxFps", &refresh.to_string())
-            }
-            Some(current) if current > refresh => {
-                push_text_change(&mut changes, options, "maxFps", &refresh.to_string())
-            }
-            _ => {}
-        }
-    }
-
-    // мип-уровни: 4 — это меньше выборок на дальних блоках и меньше мерцания,
-    // поэтому их максимум полезен во всех режимах
-    set_numeric(&mut changes, options, "mipmapLevels", 0, 4, 4);
-
-    // графический режим: fabulous дорог, но на мощном GPU это и есть "качество"
-    match option_text(options, "graphicsMode") {
-        Some("fabulous") if perf || class <= GpuClass::Mid => {
-            push_text_change(&mut changes, options, "graphicsMode", "fancy")
-        }
-        Some("fast") if quality && strong => {
-            push_text_change(&mut changes, options, "graphicsMode", "fancy")
-        }
-        Some("fancy") if perf && weak => {
-            push_text_change(&mut changes, options, "graphicsMode", "fast")
-        }
-        _ => {}
-    }
-
-    // плавное освещение: красивый, но дорогой проход на каждый блок
-    match option_text(options, "ao") {
-        Some("false") if quality && !weak => push_text_change(&mut changes, options, "ao", "true"),
-        Some("true") if perf || software => push_text_change(&mut changes, options, "ao", "false"),
-        _ => {}
-    }
-
-    // смешивание биомов: 7 — это 7×7 выборок цвета на блок
-    if let Some(current) = bounded_numeric_option(options, "biomeBlendRadius", 0, 7) {
-        let target = if perf {
-            match class {
-                GpuClass::Software => 0,
-                GpuClass::Entry => 1,
-                _ => 2,
-            }
-        } else if quality {
-            match class {
-                GpuClass::Software => 0,
-                GpuClass::Entry => 2,
-                GpuClass::Mid => 4,
-                _ => 7,
-            }
-        } else {
-            match class {
-                GpuClass::Software => 0,
-                GpuClass::Entry => 2,
-                GpuClass::Mid => 4,
-                _ => 5,
-            }
-        };
-        if current > target {
-            push_text_change(
-                &mut changes,
-                options,
-                "biomeBlendRadius",
-                &target.to_string(),
-            );
-        } else if current < target && (quality || !weak) {
-            push_text_change(
-                &mut changes,
-                options,
-                "biomeBlendRadius",
-                &target.to_string(),
-            );
-        }
-    }
-
-    // дальность прорисовки существ: модели и анимации считает CPU
-    let entity_target = if perf {
-        match class {
-            GpuClass::Software => 0.5,
-            GpuClass::Entry => 0.5,
-            _ => 0.75,
-        }
-    } else if quality {
-        match class {
-            GpuClass::Software => 0.75,
-            GpuClass::Entry => 1.0,
-            GpuClass::Mid => 1.5,
-            _ if hardware.cpu_cores >= 8 => 2.0,
-            _ => 1.5,
-        }
-    } else {
-        match class {
-            GpuClass::Software => 0.5,
-            GpuClass::Entry => 0.75,
-            GpuClass::Mid if hardware.cpu_cores <= 6 => 1.0,
-            _ => 1.25,
-        }
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return changes;
     };
-    if let Some(current) = bounded_float_option(options, "entityDistanceScaling", 0.5, 5.0) {
-        if (current - entity_target).abs() > 0.01 {
-            // без шейдеров и на сильном GPU можно доверять анимациям дальше
-            let target = if shaders && quality {
-                entity_target.min(1.5)
-            } else {
-                entity_target
-            };
-            push_text_change(
-                &mut changes,
-                options,
-                "entityDistanceScaling",
-                &format_option_float(target),
-            );
-        }
-    }
-
-    // тени существ — второй проход отрисовки всех моделей
-    match option_text(options, "entityShadows") {
-        Some("true") if perf || weak => {
-            push_text_change(&mut changes, options, "entityShadows", "false")
-        }
-        Some("false") if quality && strong => {
-            push_text_change(&mut changes, options, "entityShadows", "true")
-        }
-        _ => {}
-    }
-
-    // частицы: 0/1/2 в новых версиях, текстовые значения — в старых
-    if let Some(current) = option_text(options, "particles") {
-        let numeric = match (mode, class) {
-            (TuneMode::Performance, GpuClass::Software) => Some("0"),
-            (TuneMode::Performance, _) => Some("1"),
-            // качество не включает максимальные частицы тому, кто их не тянет
-            (TuneMode::Quality, GpuClass::Software) | (TuneMode::Quality, GpuClass::Entry) => {
-                Some("1")
-            }
-            (TuneMode::Quality, _) => Some("2"),
-            (TuneMode::Balanced, GpuClass::Software) => Some("0"),
-            (TuneMode::Balanced, GpuClass::Entry) => Some("1"),
-            (TuneMode::Balanced, _) => None,
-        };
-        let legacy = match (mode, class) {
-            (TuneMode::Performance, _) => Some("decreased"),
-            (TuneMode::Quality, GpuClass::Software) | (TuneMode::Quality, GpuClass::Entry) => {
-                Some("decreased")
-            }
-            (TuneMode::Quality, _) => Some("all"),
-            (TuneMode::Balanced, GpuClass::Software) => Some("minimal"),
-            (TuneMode::Balanced, GpuClass::Entry) => Some("decreased"),
-            (TuneMode::Balanced, _) => None,
-        };
-        let target = if current.chars().all(|c| c.is_ascii_digit()) {
-            numeric
-        } else {
-            legacy
-        };
-        if let Some(target) = target {
-            if current != target {
-                push_text_change(&mut changes, options, "particles", target);
+    if let Some(map) = value.as_object() {
+        for (key, item) in map {
+            if let Some(text) = item.as_str() {
+                changes.insert(key.clone(), text.to_owned());
             }
         }
     }
-
-    // облака: объёмные — полноэкранные слои
-    for key in ["cloudStatus", "clouds"] {
-        let current = match option_text(options, key) {
-            Some(value) => value,
-            None => continue,
-        };
-        let text_style = !current.chars().all(|c| c.is_ascii_digit());
-        let target = if perf {
-            Some("false")
-        } else if quality {
-            // качество включает объёмные облака только тому, кто их тянет
-            Some(if strong { "true" } else { "fast" })
-        } else if software {
-            Some("false")
-        } else if class == GpuClass::Entry {
-            Some("fast")
-        } else {
-            None
-        };
-        if let Some(target) = target {
-            if current != target {
-                push_text_change(&mut changes, options, key, target);
-            }
-        }
-        // в 1.21+ cloudStatus хранится числом 0..3 — конвертацию значений
-        // между форматами не делаем, чтобы не получить неизвестное игре значение
-        let _ = text_style;
-    }
-
-    // вертикальная синхронизация: без лимита FPS она сглаживает рывки,
-    // с лимитом — только добавляет задержку
-    let has_limit = bounded_numeric_option(options, "maxFps", 0, 10_000).unwrap_or(0) > 0
-        || changes.contains_key("maxFps");
-    for key in ["vsync", "enableVsync"] {
-        match option_text(options, key) {
-            Some("false") if !has_limit && (weak || perf) => {
-                push_text_change(&mut changes, options, key, "true")
-            }
-            Some("true") if has_limit && quality => {
-                push_text_change(&mut changes, options, key, "false")
-            }
-            _ => {}
-        }
-    }
-
-    // ---------- то, что раньше не трогалось вовсе ----------
-    // меню паузы рисуется поверх игры: на слабом железе оно заметно роняет кадры
-    match option_text(options, "pauseOnLostFocus") {
-        Some("true") if perf => {
-            push_text_change(&mut changes, options, "pauseOnLostFocus", "false")
-        }
-        _ => {}
-    }
-
-    // тонкие настройки масштабирования и прозрачности интерфейса
-    set_float(
-        &mut changes,
-        options,
-        "chatOpacity",
-        0.0,
-        1.0,
-        if quality { 0.9 } else { 1.0 },
-    );
-    set_float(
-        &mut changes,
-        options,
-        "textBackgroundOpacity",
-        0.0,
-        1.0,
-        if perf { 0.3 } else { 0.5 },
-    );
-    set_float(
-        &mut changes,
-        options,
-        "screenEffectScale",
-        0.0,
-        1.0,
-        if perf { 0.5 } else { 1.0 },
-    );
-    set_numeric(
-        &mut changes,
-        options,
-        "glDebugVerbosity",
-        0,
-        5,
-        if perf { 0 } else { 1 },
-    );
-    set_numeric(&mut changes, options, "chatLineSpacing", 0, 2, 0);
-    set_numeric(&mut changes, options, "chatHeightFocused", 0, 2, 1);
-
-    // GUI-масштаб: слишком мелкий интерфейс — это не "качество", а нечитаемость
-    let gui_target = hardware.gui_scale();
-    if gui_target > 0 {
-        if let Some(current) = bounded_numeric_option(options, "guiScale", 0, 4) {
-            if current != 0 && current < gui_target {
-                push_text_change(&mut changes, options, "guiScale", &gui_target.to_string());
-            }
-        }
-    }
-
-    // автопрыжок и полный экран — вкусовые, их не трогаем; но renderClouds
-    // в старых версиях дублирует clouds
-    if version < 18 {
-        if let Some(current) = option_text(options, "renderClouds") {
-            let target = if perf {
-                Some("false")
-            } else if quality {
-                Some("true")
-            } else {
-                None
-            };
-            if let Some(target) = target.filter(|target| *target != current) {
-                push_text_change(&mut changes, options, "renderClouds", target);
-            }
-        }
-    }
-
-    // финальный фильтр: ни одно значение не уходит в файл без проверки типа
-    // и диапазона — лучше не тронуть настройку, чем сломать запуск игры
-    changes.retain(|key, value| option_value_is_safe(options, key, value));
     changes
 }
 
@@ -1011,6 +633,7 @@ fn minecraft_change_note(
     to: &str,
     options: &Map<String, Value>,
     hardware: &HardwareProfile,
+    display_target: i64,
     mode: TuneMode,
 ) -> (String, String) {
     let mode_note = format!("режим «{}»", mode.title());
@@ -1048,11 +671,18 @@ fn minecraft_change_note(
         ),
         "maxFps" => (
             "Лимит FPS".to_owned(),
-            if hardware.display_hz > 0 {
-                format!(
-                    "{to} кадров/с — частота дисплея {} Гц: больше кадров экран не покажет, а рендер впустую греет GPU",
-                    hardware.display_hz
-                )
+            if display_target > 0 {
+                if display_target > hardware.display_hz {
+                    format!(
+                        "{to} кадров/с — потолок дисплея {} Гц (сейчас работает на {}): больше кадров панель не покажет, а рендер впустую греет GPU",
+                        display_target, hardware.display_hz
+                    )
+                } else {
+                    format!(
+                        "{to} кадров/с — частота дисплея {} Гц: больше кадров экран не покажет, а рендер впустую греет GPU",
+                        display_target
+                    )
+                }
             } else {
                 format!("{to} кадров/с — лимит для класса GPU «{gpu}»: без потолка слабое железо греется и роняет кадры")
             },
@@ -1241,6 +871,7 @@ struct PlanContext<'a> {
     current_java_path: &'a str,
     current_preset: &'a str,
     flags: &'a [String],
+    fps_cap: i64,
 }
 
 /// информационные советы: чего не хватает сборке; не применяются
@@ -1402,12 +1033,25 @@ fn build_recommendations(ctx: &PlanContext<'_>) -> Vec<Value> {
     }
 
     let current_fps = bounded_numeric_option(ctx.options, "maxFps", 0, 10_000);
-    if hardware.display_hz > 0 {
+    let display_target = if ctx.fps_cap > hardware.display_hz {
+        ctx.fps_cap
+    } else {
+        hardware.display_hz
+    };
+    if display_target > 0 {
         if let Some(current) = current_fps {
-            if current > hardware.display_hz {
+            if current > display_target {
+                let hz_note = if display_target > hardware.display_hz {
+                    format!(
+                        "панель умеет {display_target} Гц, сейчас работает на {} Гц",
+                        hardware.display_hz
+                    )
+                } else {
+                    format!("дисплей работает на {display_target} Гц")
+                };
                 recommendations.push(json!({
                     "title": "Лимит FPS выше частоты дисплея",
-                    "detail": format!("Текущий лимит — {current} кадров/с, дисплей работает на {} Гц. Кадры сверх этого не показываются, но GPU продолжает их рисовать.", hardware.display_hz),
+                    "detail": format!("Текущий лимит — {current} кадров/с, {hz_note}. Кадры сверх частоты панели не показываются, но GPU продолжает их рисовать."),
                 }));
             }
         }
@@ -1499,6 +1143,7 @@ pub(crate) fn build_plan(
     instance_path: Option<&std::path::Path>,
     fps_cap: i64,
     mode: TuneMode,
+    benchmark: Option<&Value>,
 ) -> Value {
     let minecraft_version = meta
         .get("minecraft_version")
@@ -1509,6 +1154,11 @@ pub(crate) fn build_plan(
         .to_owned();
     let buckets = classify_mods(mods);
     let hardware = super::hardware::profile_cached();
+    let display_target = if fps_cap > hardware.display_hz {
+        fps_cap
+    } else {
+        hardware.display_hz
+    };
     let setting_str = |key: &str, default: &str| -> String {
         current_settings
             .get(key)
@@ -1520,7 +1170,7 @@ pub(crate) fn build_plan(
 
     // --- настройки Minecraft считаем первыми: дистанции из плана определяют
     // сколько чанков и тиков JVM придётся держать в куче
-    let minecraft_options = recommended_minecraft_options(
+    let mut minecraft_options = recommended_minecraft_options(
         options,
         hardware,
         stat_i64(stats, "shader_count"),
@@ -1528,6 +1178,201 @@ pub(crate) fn build_plan(
         &minecraft_version,
         mode,
     );
+
+    // --- замер бенчмарка правит решение по дистанции: профиль железа лишь
+    // эвристика, измеренный FPS главнее
+    let mut benchmark_recommendation: Option<Value> = None;
+    let mut benchmark_note = String::new();
+    let bench_avg = benchmark
+        .and_then(|value| value.get("avg_fps"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    if bench_avg > 0.0 {
+        let bench_p1 = benchmark
+            .and_then(|value| value.get("p1_low"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let bench_rd = benchmark
+            .and_then(|value| value.get("render_distance"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let current_rd = bounded_numeric_option(options, "renderDistance", 2, 1024);
+        let target_fps = if fps_cap > 0 { fps_cap } else { 60 };
+        let heuristic_rd = minecraft_options
+            .get("renderDistance")
+            .and_then(|value| value.parse::<i64>().ok());
+        benchmark_note = format!(
+            "Последний замер: {} FPS в среднем{}, дистанция на прогоне {}",
+            bench_avg.round(),
+            if bench_p1 > 0.0 {
+                format!(", 1% low {}", bench_p1.round())
+            } else {
+                String::new()
+            },
+            if bench_rd > 0 {
+                format!("{bench_rd} чанков")
+            } else {
+                "не записана".to_owned()
+            },
+        );
+        let stale = current_rd.is_some() && bench_rd > 0 && bench_rd != current_rd.unwrap();
+        if stale {
+            benchmark_recommendation = Some(json!({
+                "title": "Замер сделан при другой дистанции",
+                "detail": format!(
+                    "Бенчмарк гонял {bench_rd} чанков, в options.txt сейчас {}. По этому прогону дистанцию не корректирую: запусти бенчмарк заново при текущих настройках.",
+                    current_rd.unwrap()
+                ),
+            }));
+        } else if let Some(current) = current_rd {
+            let headroom = bench_avg >= target_fps as f64 * 1.05;
+            let mut restored: Vec<String> = Vec::new();
+            if headroom {
+                for (key, proposed) in minecraft_options.clone() {
+                    if key == "renderDistance" {
+                        continue;
+                    }
+                    if let Some(actual) = options.get(&key).and_then(Value::as_str) {
+                        if heuristic_lower_quality(&key, &proposed, actual) {
+                            minecraft_options.remove(&key);
+                            restored.push(key);
+                        }
+                    }
+                }
+            }
+            // недобор снижает весь набор, а не только дистанцию: настройки,
+            // которых эвристика не тронула, режет по масштабу замера
+            let mut measured: Vec<String> = Vec::new();
+            let effective = if bench_p1 > 0.0 {
+                bench_avg.min(bench_p1 * 1.25)
+            } else {
+                bench_avg
+            };
+            let ratio = effective / target_fps as f64;
+            if ratio < 0.95 && mode != TuneMode::Quality {
+                for key in MEASUREMENT_KEYS {
+                    let Some(actual) = options.get(key).and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(value) = measurement_reduction(key, actual, ratio) else {
+                        continue;
+                    };
+                    let worse = |a: &str, b: &str| match (a.parse::<f64>(), b.parse::<f64>()) {
+                        (Ok(left), Ok(right)) => left < right,
+                        _ => heuristic_lower_quality(key, a, b),
+                    };
+                    match minecraft_options.get(key).map(String::as_str) {
+                        Some(existing) if worse(existing, &value) => {}
+                        _ => {
+                            minecraft_options.insert(key.to_owned(), value.clone());
+                            measured.push(key.to_owned());
+                        }
+                    }
+                }
+            }
+            let distance_change = benchmark_render_distance(
+                heuristic_rd,
+                current,
+                bench_avg,
+                bench_p1,
+                target_fps,
+                hardware.render_distance_ceiling(),
+                mode,
+            );
+            let distance_changed = match distance_change {
+                Some(value) if value == current && heuristic_rd.is_some() => {
+                    minecraft_options.remove("renderDistance");
+                    restored.push("renderDistance".to_owned());
+                    false
+                }
+                Some(value) if value != current => {
+                    minecraft_options.insert("renderDistance".to_owned(), value.to_string());
+                    true
+                }
+                _ => false,
+            };
+            if !measured.is_empty() {
+                let mut detail = format!(
+                    "По замеру {} FPS в среднем (1% low {}) против {} Гц недобор — снижаю по замеру: {}.",
+                    bench_avg.round(),
+                    if bench_p1 > 0.0 {
+                        bench_p1.round().to_string()
+                    } else {
+                        "—".to_owned()
+                    },
+                    target_fps,
+                    measured.join(", "),
+                );
+                if distance_changed {
+                    let to = minecraft_options
+                        .get("renderDistance")
+                        .and_then(|value| value.parse::<i64>().ok())
+                        .unwrap_or(current);
+                    detail.push_str(&format!(" Дистанция рендера: {} → {} чанков.", current, to));
+                }
+                benchmark_recommendation = Some(json!({
+                    "title": "По замеру недобор кадров: снижаю настройки",
+                    "detail": detail,
+                }));
+            } else if !restored.is_empty() {
+                let mut detail = format!(
+                    "По замеру {} FPS в среднем (1% low {}) против {} Гц дисплея запас есть — снижать их не буду: {}.",
+                    bench_avg.round(),
+                    if bench_p1 > 0.0 {
+                        bench_p1.round().to_string()
+                    } else {
+                        "—".to_owned()
+                    },
+                    target_fps,
+                    restored.join(", "),
+                );
+                if distance_changed {
+                    let to = minecraft_options
+                        .get("renderDistance")
+                        .and_then(|value| value.parse::<i64>().ok())
+                        .unwrap_or(current);
+                    detail.push_str(&format!(" Дистанция рендера: {} → {} чанков.", current, to));
+                }
+                benchmark_recommendation = Some(json!({
+                    "title": "По замеру кадры с запасом: снижение не нужно",
+                    "detail": detail,
+                }));
+            } else if distance_changed {
+                let value = minecraft_options
+                    .get("renderDistance")
+                    .and_then(|value| value.parse::<i64>().ok())
+                    .unwrap_or(current);
+                let (title, why) = if value < current {
+                    (
+                        "По замеру снижаю дистанцию рендера",
+                        "чтобы средний FPS вышел на частоту дисплея",
+                    )
+                } else {
+                    (
+                        "По замеру поднимаю дистанцию рендера",
+                        "замер даёт запас кадров: картинка шире, а FPS остаётся выше частоты дисплея",
+                    )
+                };
+                benchmark_recommendation = Some(json!({
+                    "title": title,
+                    "detail": format!(
+                        "Бенчмарк: {} FPS в среднем (1% low {}) при {} чанках против {} Гц дисплея. {} → {} чанков, {}.",
+                        bench_avg.round(),
+                        if bench_p1 > 0.0 {
+                            bench_p1.round().to_string()
+                        } else {
+                            "—".to_owned()
+                        },
+                        current,
+                        target_fps,
+                        current,
+                        value,
+                        why
+                    ),
+                }));
+            }
+        }
+    }
     let mut planned_options = options.clone();
     for (key, value) in &minecraft_options {
         planned_options.insert(key.clone(), json!(value));
@@ -1672,7 +1517,8 @@ pub(crate) fn build_plan(
     }
 
     for (key, value) in &minecraft_options {
-        let (label, reason) = minecraft_change_note(key, value, options, hardware, mode);
+        let (label, reason) =
+            minecraft_change_note(key, value, options, hardware, display_target, mode);
         changes.push(json!({
             "key": key,
             "category": "Minecraft",
@@ -1691,6 +1537,7 @@ pub(crate) fn build_plan(
     };
 
     let ctx = PlanContext {
+        fps_cap,
         stats,
         options,
         meta,
@@ -1705,6 +1552,9 @@ pub(crate) fn build_plan(
         flags: &flags,
     };
     let mut recommendations = build_recommendations(&ctx);
+    if let Some(extra) = benchmark_recommendation {
+        recommendations.push(extra);
+    }
     // дополнительно находим повреждённые архивы и моды для другого загрузчика
     let loader = meta
         .get("loader")
@@ -1746,6 +1596,31 @@ pub(crate) fn build_plan(
             }));
         }
     }
+    let mut notes = vec![
+        format!("Версии нужна Java {java_major}+; авто-выбор рантайма сам подтянет подходящий"),
+        format!(
+            "Система: {} — под игру отведено не более {:.0}%",
+            config::format_memory_kib(system_total_kib),
+            share * 100.0
+        ),
+        format!(
+            "Железо: класс GPU «{}», {} потоков CPU, дисплей {}×{}{}",
+            hardware.gpu_class.title(),
+            hardware.cpu_cores,
+            hardware.display_width,
+            hardware.display_height,
+            if hardware.display_hz > 0 {
+                format!("@{}Гц", hardware.display_hz)
+            } else {
+                String::new()
+            }
+        ),
+        "Пользовательские JVM-аргументы и пресет сохраняются, кроме -Xms выше нового -Xmx"
+            .to_owned(),
+    ];
+    if !benchmark_note.is_empty() {
+        notes.push(benchmark_note);
+    }
     json!({
         "mode": mode.as_str(),
         "mode_title": mode.title(),
@@ -1773,52 +1648,233 @@ pub(crate) fn build_plan(
         // правки options.txt: ключ → значение; применяются вместе с
         // настройками лаунчера, каждая показана в changes
         "options_changes": options_changes,
-        "notes": [
-            format!("Версии нужна Java {java_major}+; авто-выбор рантайма сам подтянет подходящий"),
-            format!(
-                "Система: {} — под игру отведено не более {:.0}%",
-                config::format_memory_kib(system_total_kib),
-                share * 100.0
-            ),
-            format!(
-                "Железо: класс GPU «{}», {} потоков CPU, дисплей {}×{}{}",
-                hardware.gpu_class.title(),
-                hardware.cpu_cores,
-                hardware.display_width,
-                hardware.display_height,
-                if hardware.display_hz > 0 { format!("@{}Гц", hardware.display_hz) } else { String::new() }
-            ),
-            "Пользовательские JVM-аргументы и пресет сохраняются, кроме -Xms выше нового -Xmx".to_owned(),
-        ],
+        "notes": notes,
     })
 }
 
-fn clamped_xms_argument(argument: &str, max_heap_kib: i64) -> Option<String> {
-    let initial = config::parse_memory_kib(argument.strip_prefix("-Xms")?).ok()?;
-    if initial <= max_heap_kib {
+/// предлагает ли эвристика ухудшить настройку относительно текущего значения;
+/// замер бенчмарка с запасом кадров откатывает такие правки
+/// порядок ключей измерительного пакета для рекомендации
+const MEASUREMENT_KEYS: [&str; 8] = [
+    "simulationDistance",
+    "entityDistanceScaling",
+    "biomeBlendRadius",
+    "renderClouds",
+    "entityShadows",
+    "particles",
+    "ao",
+    "graphicsMode",
+];
+
+/// снижение по замеру для настройки, которую эвристика не тронула:
+/// ratio — эффективный FPS / цель, чем глубже недобор, тем агрессивнее шаг
+fn measurement_reduction(key: &str, current: &str, ratio: f64) -> Option<String> {
+    let numeric = |value: &str| value.parse::<f64>().ok();
+    match key {
+        "simulationDistance" | "biomeBlendRadius" => {
+            let value = numeric(current)?;
+            let floor = if key == "simulationDistance" {
+                5.0
+            } else {
+                0.0
+            };
+            let scaled = (((value * ratio).round() as i64) as f64).max(floor);
+            if scaled < value {
+                Some((scaled as i64).to_string())
+            } else {
+                None
+            }
+        }
+        "entityDistanceScaling" => {
+            let value = numeric(current)?;
+            let notch = if ratio < 0.7 {
+                0.5
+            } else if ratio < 0.9 {
+                0.75
+            } else {
+                return None;
+            };
+            if notch < value {
+                Some(format!("{notch}"))
+            } else {
+                None
+            }
+        }
+        "renderClouds" => {
+            if ratio >= 0.9 {
+                return None;
+            }
+            match current {
+                "true" => Some(if ratio < 0.8 { "false" } else { "fast" }),
+                "fast" => Some("false"),
+                _ => None,
+            }
+            .map(str::to_owned)
+        }
+        "entityShadows" => {
+            if ratio < 0.9 && current == "true" {
+                Some("false".to_owned())
+            } else {
+                None
+            }
+        }
+        "particles" => {
+            if ratio >= 0.9 {
+                return None;
+            }
+            let rank = particles_rank(current);
+            if rank == 0 {
+                return None;
+            }
+            let target = if ratio < 0.7 { 0 } else { rank - 1 };
+            Some(
+                match target {
+                    2 => "all",
+                    1 => "decreased",
+                    _ => "minimal",
+                }
+                .to_owned(),
+            )
+        }
+        "ao" => {
+            if ratio < 0.8 && current == "true" {
+                Some("false".to_owned())
+            } else {
+                None
+            }
+        }
+        "graphicsMode" => {
+            if ratio < 0.7 && (current == "fancy" || current == "fabulous") {
+                Some("fast".to_owned())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn heuristic_lower_quality(key: &str, proposed: &str, current: &str) -> bool {
+    match key {
+        "renderDistance"
+        | "simulationDistance"
+        | "mipmapLevels"
+        | "entityDistanceScaling"
+        | "biomeBlendRadius" => match (proposed.parse::<i64>(), current.parse::<i64>()) {
+            (Ok(proposed), Ok(current)) => proposed < current,
+            _ => false,
+        },
+        "graphicsMode" => graphics_rank(proposed) < graphics_rank(current),
+        "particles" => particles_rank(proposed) < particles_rank(current),
+        "ao" | "entityShadows" | "renderClouds" => proposed == "false" && current == "true",
+        _ => false,
+    }
+}
+
+fn graphics_rank(value: &str) -> u8 {
+    match value {
+        "fabulous" => 2,
+        "fancy" => 1,
+        _ => 0,
+    }
+}
+
+fn particles_rank(value: &str) -> u8 {
+    match value {
+        "all" => 2,
+        "decreased" => 1,
+        _ => 0,
+    }
+}
+
+/// решение по дистанции рендера от замера бенчмарка:
+/// None — план не трогаем, Some(значение) — дистанция должна стать такой
+fn benchmark_render_distance(
+    heuristic: Option<i64>,
+    current: i64,
+    avg_fps: f64,
+    p1_low: f64,
+    target_fps: i64,
+    ceiling: i64,
+    mode: TuneMode,
+) -> Option<i64> {
+    if avg_fps <= 0.0 || target_fps <= 0 || current < 2 {
         return None;
     }
-    let max_heap = config::format_memory_kib(max_heap_kib);
-    Some(format!(
-        "-Xms{}",
-        config::java_memory_value(&max_heap).ok()?
-    ))
+    let target = target_fps as f64;
+    if let Some(proposed) = heuristic {
+        if proposed < current && avg_fps >= target * 1.05 {
+            return Some(current);
+        }
+    }
+    if avg_fps >= target * 1.05 {
+        if mode == TuneMode::Quality && ceiling > current && avg_fps >= target * 1.3 {
+            let room = (avg_fps * current as f64 / (target * 1.1)) as i64;
+            let raised = room.min(ceiling).max(current + 2);
+            if raised > current && raised <= ceiling {
+                return Some(raised);
+            }
+        }
+        return None;
+    }
+    if avg_fps < target * 0.95 && heuristic.is_none() && mode != TuneMode::Quality {
+        let effective = if p1_low > 0.0 {
+            avg_fps.min(p1_low * 1.25)
+        } else {
+            avg_fps
+        };
+        let scaled = (current as f64 * effective / target).round() as i64;
+        let lowered = scaled.max(6).min(current - 1);
+        if lowered < current {
+            return Some(lowered);
+        }
+    }
+    None
+}
+
+fn clamped_xms_argument(argument: &str, max_heap_kib: i64) -> Option<String> {
+    let mut out = vec![0u8; 256];
+    unsafe {
+        niv_at_clamp_one(
+            niv_at_str(argument),
+            max_heap_kib,
+            config::recommended_memory_kib(),
+            out.as_mut_ptr(),
+            out.len(),
+        )
+    };
+    let text = niv_at_read_out(&out)?;
+    if text.is_empty() {
+        return None;
+    }
+    let value = serde_json::from_str::<Value>(text).ok()?;
+    value.as_str().map(str::to_owned)
 }
 
 fn clamp_oversized_xms_arguments(arguments: &[String], max_heap_kib: i64) -> Option<Vec<String>> {
-    let mut changed = false;
-    let adjusted = arguments
-        .iter()
-        .map(|argument| {
-            if let Some(clamped) = clamped_xms_argument(argument, max_heap_kib) {
-                changed = true;
-                clamped
-            } else {
-                argument.clone()
-            }
-        })
-        .collect();
-    changed.then_some(adjusted)
+    let args: Vec<NivAtStr> = arguments.iter().map(|text| niv_at_str(text)).collect();
+    let mut out = vec![0u8; 65536];
+    unsafe {
+        niv_at_clamp_xms(
+            args.as_ptr(),
+            args.len(),
+            max_heap_kib,
+            config::recommended_memory_kib(),
+            out.as_mut_ptr(),
+            out.len(),
+        )
+    };
+    let text = niv_at_read_out(&out)?;
+    if text == "null" {
+        return None;
+    }
+    let value = serde_json::from_str::<Value>(text).ok()?;
+    let items = value.as_array()?;
+    let mut adjusted = Vec::with_capacity(items.len());
+    for item in items {
+        adjusted.push(item.as_str()?.to_owned());
+    }
+    Some(adjusted)
 }
 
 /// набор полей для InstanceWorkspace.save_settings по плану
@@ -1952,10 +2008,11 @@ pub(crate) fn instance_autotune(request: &Value) -> Result<Value, String> {
         .cloned()
         .unwrap_or_default();
     let mode = TuneMode::from_request(request);
+    let benchmark = super::benchmark::latest_benchmark_run(&info.name);
     let crash_failures = consecutive_launch_failures(&info.path);
-    // ограничение FPS задаёт нативная частота дисплея; при отсутствии данных (0)
-    // автонастройка берёт её из профиля железа
-    let fps_cap = super::system::display_refresh_hz().unwrap_or(0);
+    // цель — максимальная частота, которую панель умеет: она может работать
+    // на 60 Гц, поддерживая 144; при отсутствии данных (0) берёт её из профиля железа
+    let fps_cap = super::system::display_max_refresh_hz().unwrap_or(0);
     let mut plan = build_plan(
         &stats,
         &manifest.options,
@@ -1967,6 +2024,7 @@ pub(crate) fn instance_autotune(request: &Value) -> Result<Value, String> {
         Some(info.path.as_path()),
         fps_cap,
         mode,
+        benchmark.as_ref(),
     );
     plan["instance_name"] = json!(info.name);
     plan["mode"] = json!(mode.as_str());
@@ -2025,6 +2083,145 @@ pub(crate) fn instance_autotune(request: &Value) -> Result<Value, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn benchmark_headroom_cancels_heuristic_lowering() {
+        assert_eq!(
+            benchmark_render_distance(Some(20), 32, 100.0, 82.0, 60, 24, TuneMode::Balanced),
+            Some(32)
+        );
+        assert_eq!(
+            benchmark_render_distance(Some(8), 4, 100.0, 82.0, 60, 24, TuneMode::Balanced),
+            None
+        );
+    }
+
+    #[test]
+    fn benchmark_shortfall_lowers_render_distance() {
+        assert_eq!(
+            benchmark_render_distance(None, 32, 100.0, 82.0, 144, 24, TuneMode::Balanced),
+            Some(22)
+        );
+        assert_eq!(
+            benchmark_render_distance(None, 32, 100.0, 82.0, 144, 24, TuneMode::Quality),
+            None
+        );
+        assert_eq!(
+            benchmark_render_distance(Some(20), 32, 0.0, 0.0, 60, 24, TuneMode::Balanced),
+            None
+        );
+        assert_eq!(
+            benchmark_render_distance(None, 32, 100.0, 82.0, 0, 24, TuneMode::Balanced),
+            None
+        );
+    }
+
+    #[test]
+    fn benchmark_quality_raises_with_headroom() {
+        assert_eq!(
+            benchmark_render_distance(None, 12, 100.0, 90.0, 60, 24, TuneMode::Quality),
+            Some(18)
+        );
+    }
+
+    #[test]
+    fn heuristic_lower_quality_covers_fps_settings() {
+        assert!(heuristic_lower_quality("simulationDistance", "8", "12"));
+        assert!(heuristic_lower_quality("mipmapLevels", "2", "4"));
+        assert!(heuristic_lower_quality("graphicsMode", "fast", "fancy"));
+        assert!(heuristic_lower_quality("particles", "minimal", "all"));
+        assert!(heuristic_lower_quality("ao", "false", "true"));
+        assert!(heuristic_lower_quality("entityShadows", "false", "true"));
+        assert!(!heuristic_lower_quality("graphicsMode", "fancy", "fast"));
+        assert!(!heuristic_lower_quality("maxFps", "60", "260"));
+        assert!(!heuristic_lower_quality("vsync", "false", "true"));
+        assert!(!heuristic_lower_quality(
+            "simulationDistance",
+            "8",
+            "не число"
+        ));
+    }
+
+    #[test]
+    fn measurement_reduction_steps_down_by_shortfall() {
+        assert_eq!(
+            measurement_reduction("simulationDistance", "12", 0.69),
+            Some("8".to_owned())
+        );
+        assert_eq!(measurement_reduction("simulationDistance", "4", 0.9), None);
+        assert_eq!(
+            measurement_reduction("biomeBlendRadius", "7", 0.69),
+            Some("5".to_owned())
+        );
+        assert_eq!(
+            measurement_reduction("entityDistanceScaling", "1.0", 0.85),
+            Some("0.75".to_owned())
+        );
+        assert_eq!(
+            measurement_reduction("entityDistanceScaling", "0.5", 0.65),
+            None
+        );
+        assert_eq!(
+            measurement_reduction("renderClouds", "true", 0.85),
+            Some("fast".to_owned())
+        );
+        assert_eq!(
+            measurement_reduction("renderClouds", "true", 0.75),
+            Some("false".to_owned())
+        );
+        assert_eq!(
+            measurement_reduction("renderClouds", "fast", 0.85),
+            Some("false".to_owned())
+        );
+        assert_eq!(measurement_reduction("renderClouds", "false", 0.85), None);
+        assert_eq!(
+            measurement_reduction("entityShadows", "true", 0.85),
+            Some("false".to_owned())
+        );
+        assert_eq!(
+            measurement_reduction("particles", "all", 0.85),
+            Some("decreased".to_owned())
+        );
+        assert_eq!(
+            measurement_reduction("particles", "all", 0.65),
+            Some("minimal".to_owned())
+        );
+        assert_eq!(
+            measurement_reduction("ao", "true", 0.75),
+            Some("false".to_owned())
+        );
+        assert_eq!(
+            measurement_reduction("graphicsMode", "fancy", 0.65),
+            Some("fast".to_owned())
+        );
+        assert_eq!(measurement_reduction("graphicsMode", "fancy", 0.85), None);
+        assert_eq!(measurement_reduction("maxFps", "260", 0.5), None);
+    }
+
+    #[test]
+    fn headroom_cancels_lowering_for_every_mode() {
+        assert_eq!(
+            benchmark_render_distance(Some(28), 32, 100.0, 80.0, 60, 32, TuneMode::Performance),
+            Some(32)
+        );
+        assert_eq!(
+            benchmark_render_distance(Some(28), 32, 100.0, 80.0, 60, 32, TuneMode::Balanced),
+            Some(32)
+        );
+        assert_eq!(
+            benchmark_render_distance(Some(28), 32, 100.0, 80.0, 60, 32, TuneMode::Quality),
+            Some(32)
+        );
+    }
+
+    fn allowed_tokens(key: &str) -> Vec<String> {
+        let mut out = vec![0u8; 512];
+        unsafe {
+            super::niv_at_allowed_tokens(super::niv_at_str(key), out.as_mut_ptr(), out.len())
+        };
+        let text = super::niv_at_read_out(&out).unwrap_or_default();
+        serde_json::from_str(text).unwrap_or_default()
+    }
+
     use super::*;
 
     fn stats(mod_count: i64, class_count: i64, shader_count: i64) -> Map<String, Value> {
@@ -2426,6 +2623,7 @@ mod tests {
             None,
             0,
             TuneMode::Balanced,
+            None,
         )
     }
 
@@ -2524,6 +2722,7 @@ mod tests {
             None,
             0,
             TuneMode::Balanced,
+            None,
         );
         assert_eq!(crashed["heap_mib"], base["heap_mib"]);
         let titles: Vec<&str> = crashed["recommendations"]
@@ -2662,6 +2861,7 @@ mod tests {
     ) -> Vec<String> {
         let flags: Vec<String> = Vec::new();
         let ctx = PlanContext {
+            fps_cap: 0,
             stats: stats_value,
             options,
             meta,
@@ -2707,6 +2907,7 @@ mod tests {
         let hardware = low();
         let flags: Vec<String> = Vec::new();
         let ctx = PlanContext {
+            fps_cap: 0,
             stats: &stats_value,
             options: &options,
             meta: &meta,
@@ -3079,7 +3280,9 @@ mod tests {
                         .contains(&key.as_str())
                         {
                             assert!(
-                                allowed_tokens(key).contains(&value.as_str()),
+                                allowed_tokens(key)
+                                    .iter()
+                                    .any(|token| token == value.as_str()),
                                 "{key} = {value} не из словаря"
                             );
                         }

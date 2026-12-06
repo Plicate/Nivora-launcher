@@ -83,6 +83,20 @@ impl SecurityPolicy {
     }
 }
 
+pub(crate) fn sandbox_maps_instance_paths(settings: &Value) -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    let Ok(policy) = security_policy(settings) else {
+        return false;
+    };
+    match policy.profile.as_str() {
+        "compat" | "off" => false,
+        "manual" => which("bwrap").is_some() && !policy.host_file_write,
+        _ => true,
+    }
+}
+
 pub(crate) fn normalize_security_profile(value: &Value) -> Result<String, String> {
     let profile = value.as_str().unwrap_or("").trim().to_lowercase();
     let profile = if profile.is_empty() {
@@ -375,10 +389,12 @@ pub(crate) fn prepare_process(
         let relative_target = target.strip_prefix("/instance/").unwrap_or(target);
         let target_path = instance_dir.join(relative_target);
         if relative_target.split(['/', '\\']).any(|part| part == "..")
-            || target_path.exists()
             || is_reparse_point(&target_path)
         {
-            return Err("Путь Java argument file занят или небезопасен".to_owned());
+            return Err(format!(
+                "Путь Java argument file занят или небезопасен: {}",
+                target_path.display()
+            ));
         }
         argument_file_reference = format!("@/proc/self/fd/{}", _fd);
         for value in mapped_command.iter_mut() {
@@ -954,7 +970,7 @@ fn map_instance_path(value: &str, instance_dir: &Path) -> String {
     value.to_owned()
 }
 
-fn map_instance_argument(value: &str, instance_dir: &Path) -> String {
+pub(crate) fn map_instance_argument(value: &str, instance_dir: &Path) -> String {
     if let Some((prefix, suffix)) = value.split_once('=') {
         let mapped = map_instance_path_list(suffix, instance_dir);
         if mapped != suffix {

@@ -730,17 +730,40 @@ fn java_argument(value: &str) -> Result<String, String> {
     ))
 }
 
+fn java_argument_file_content(
+    arguments: &[String],
+    instance_dir: &Path,
+    map_instance_paths: bool,
+) -> Result<String, String> {
+    arguments
+        .iter()
+        .map(|value| {
+            let mapped = if map_instance_paths {
+                security::map_instance_argument(value, instance_dir)
+            } else {
+                value.clone()
+            };
+            java_argument(&mapped)
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(|parts| parts.join("\n") + "\n")
+}
+
 fn create_java_argument_file(
     arguments: &[String],
     instance_dir: &Path,
     private_directory: Option<&Path>,
+    map_instance_paths: bool,
 ) -> Result<JavaArgumentFile, String> {
-    let content = arguments
-        .iter()
-        .map(|value| java_argument(value))
-        .collect::<Result<Vec<_>, _>>()?
-        .join("\n")
-        + "\n";
+    // фиксированный путь цели очищаем сами: файл от прерванного запуска
+    // иначе ловит наша же проверка «занят»
+    let _ = fs::remove_file(
+        instance_dir
+            .join(security::CELL_DIRECTORY)
+            .join("tmp")
+            .join(".trial-launcher-java-args"),
+    );
+    let content = java_argument_file_content(arguments, instance_dir, map_instance_paths)?;
 
     // в Linux игра и bwrap наследуют memfd, поэтому временный файл не нужен
     #[cfg(target_os = "linux")]
@@ -1419,6 +1442,7 @@ fn run_process_with_termination_grace(
         .spawn()
         .map_err(|error| format!("Не удалось запустить Java: {error}"))?;
     let pid = child.id() as i32;
+    let _audio_guard = super::audio_ring::acquire();
     if let Some(instance_name) = run.instance_dir.file_name() {
         events::emit_instance_status_event("session-started", "", &instance_name.to_string_lossy());
     }
@@ -2085,6 +2109,28 @@ fn launch_session(
     let instance_name = info.as_ref().map(|info| info.name.clone());
     let mut launch_settings =
         effective_launch_settings(&workspace, config, instance_name.as_deref(), request)?;
+    if let Some(extra) = request.get("benchmark_jvm_args").and_then(Value::as_array) {
+        let mut args: Vec<String> = extra
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        if !args.is_empty() {
+            let existing: Vec<String> = launch_settings
+                .get("jvm_arguments")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            args.extend(existing);
+            launch_settings["jvm_arguments"] = json!(args);
+        }
+    }
     if let Some(world) = request
         .get("world")
         .and_then(Value::as_str)
@@ -3097,6 +3143,7 @@ mod tests {
             &["-Xmx1G".to_owned(), "-Dkey=value with spaces".to_owned()],
             &instance_dir,
             Some(&directory),
+            false,
         )
         .unwrap();
         if let Some(path) = file.path.clone() {
@@ -3115,6 +3162,22 @@ mod tests {
             file.close();
         }
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn java_argument_file_content_maps_instance_paths() {
+        let instance_dir = Path::new("/home/user/game/instances/demo");
+        let jar = format!("{}/versions/1.21/1.21.jar", instance_dir.display());
+        let arguments = vec![
+            "-Xmx1G".to_owned(),
+            "-cp".to_owned(),
+            jar.clone(),
+            "net.minecraft.client.main.Main".to_owned(),
+        ];
+        let mapped = java_argument_file_content(&arguments, instance_dir, true).unwrap();
+        assert!(mapped.contains("\"/instance/versions/1.21/1.21.jar\""));
+        let plain = java_argument_file_content(&arguments, instance_dir, false).unwrap();
+        assert!(plain.contains(&format!("\"{jar}\"")));
     }
 
     #[test]

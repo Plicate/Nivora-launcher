@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import QRCode from 'qrcode'
+import type QRCodeModule from 'qrcode'
+
+let qrModule: typeof QRCodeModule | undefined
 
 const props = withDefaults(defineProps<{ value: string; size?: number; label?: string }>(), {
   size: 168,
@@ -17,7 +19,8 @@ watch(
       return
     }
     try {
-      svg.value = await QRCode.toString(value, {
+      if (!qrModule) qrModule = (await import('qrcode')).default
+      svg.value = await qrModule.toString(value, {
         type: 'svg',
         errorCorrectionLevel: 'M',
         margin: 2,

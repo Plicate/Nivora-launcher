@@ -7,10 +7,12 @@ use std::path::{Path, PathBuf};
 
 mod accounts;
 mod advancements;
+mod audio_ring;
 mod auto_repair;
 mod autotune;
 mod backups;
 pub mod bedrock;
+mod benchmark;
 mod block_icons;
 mod bootstrap;
 mod cloud;
@@ -29,9 +31,9 @@ mod instance_compare;
 mod instance_files;
 pub mod instance_guard;
 mod instance_manifest;
-mod instance_upgrade;
 mod instance_mod_profiles;
 mod instance_pins;
+mod instance_upgrade;
 mod instance_versions;
 mod instance_workspace;
 mod instances;
@@ -61,6 +63,7 @@ pub mod world_actions;
 pub mod world_import;
 mod world_preview;
 mod world_preview_colors;
+mod world_preview_ffi;
 mod world_preview_textures;
 
 pub(crate) fn ensure_runtime_dir() -> Result<PathBuf, String> {
@@ -249,6 +252,10 @@ pub const NATIVE_OPS: &[&str] = &[
     "recording_start",
     "recording_stop",
     "recording_status",
+    "clip_buffer_start",
+    "clip_buffer_stop",
+    "clip_buffer_status",
+    "clip_save",
     "cloud_status",
     "cloud_configure",
     "cloud_test",
@@ -269,6 +276,11 @@ pub const NATIVE_OPS: &[&str] = &[
     "launch_instance",
     "shader_benchmark_start",
     "shader_benchmark_status",
+    "benchmark_run",
+    "benchmark_status",
+    "benchmark_history",
+    "benchmark_compare",
+    "benchmark_cancel",
     "skins_list",
     "skins_import",
     "skins_export",
@@ -549,6 +561,17 @@ pub fn handle(operation: &str, request: &Value) -> Result<Value, String> {
         "plugin_list" => Ok(ok_response(operation, plugins::plugin_list(request)?)),
         "java_validate" => Ok(ok_response(operation, system::java_validate(request)?)),
         "system_metrics" => Ok(ok_response(operation, metrics::system_metrics(request)?)),
+        "benchmark_run" => Ok(ok_response(operation, benchmark::benchmark_run(request)?)),
+        "benchmark_status" => Ok(ok_response(
+            operation,
+            benchmark::benchmark_status(request)?,
+        )),
+        "benchmark_history" => Ok(ok_response(operation, benchmark::benchmark_history()?)),
+        "benchmark_compare" => Ok(ok_response(
+            operation,
+            benchmark::benchmark_compare(request)?,
+        )),
+        "benchmark_cancel" => Ok(ok_response(operation, benchmark::benchmark_cancel()?)),
         "overlay_state" => Ok(ok_response(operation, state::overlay_state(request)?)),
         "jvm_presets_list" => Ok(ok_response(operation, ops::jvm_presets_list(request)?)),
         "launch_history" => Ok(ok_response(operation, ops::launch_history(request)?)),
@@ -800,6 +823,16 @@ pub fn handle(operation: &str, request: &Value) -> Result<Value, String> {
         "recording_start" => Ok(ok_response(operation, recorder::recording_start(request)?)),
         "recording_stop" => Ok(ok_response(operation, recorder::recording_stop(request)?)),
         "recording_status" => Ok(ok_response(operation, recorder::recording_status(request)?)),
+        "clip_buffer_start" => Ok(ok_response(
+            operation,
+            recorder::clip_buffer_start(request)?,
+        )),
+        "clip_buffer_stop" => Ok(ok_response(operation, recorder::clip_buffer_stop(request)?)),
+        "clip_buffer_status" => Ok(ok_response(
+            operation,
+            recorder::clip_buffer_status(request)?,
+        )),
+        "clip_save" => Ok(ok_response(operation, recorder::clip_save(request)?)),
         "cloud_status" => Ok(ok_response(operation, cloud::cloud_status(request)?)),
         "cloud_configure" => Ok(ok_response(operation, cloud::cloud_configure(request)?)),
         "cloud_test" => Ok(ok_response(operation, cloud::cloud_test(request)?)),

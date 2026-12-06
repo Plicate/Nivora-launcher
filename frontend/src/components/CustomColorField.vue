@@ -93,10 +93,10 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', onDocPointer))
 .custom-color { position: relative; display: inline-flex; align-items: center; gap: 8px; }
 .custom-color-swatch { width: 30px; height: 30px; flex: 0 0 30px; padding: 0; border: 1px solid var(--line-strong, rgba(255, 255, 255, .13)); border-radius: 8px; cursor: pointer; transition: transform .15s var(--ease-spring, ease); }
 .custom-color-swatch:hover { transform: scale(1.06); }
-.custom-color-code { cursor: pointer; font-family: var(--font-mono, monospace); font-size: 12px; color: var(--muted, #7d8591); }
-.custom-color-input { width: 86px; height: 30px; padding: 0 8px; border: 1px solid var(--line, rgba(255, 255, 255, .07)); border-radius: 8px; background: var(--panel-raised, #1a1e24); color: var(--text, #fff); font-family: var(--font-mono, monospace); font-size: 12px; outline: none; }
-.custom-color-input--invalid { border-color: var(--danger, #e5484d); }
-.custom-color-palette { position: absolute; top: calc(100% + 6px); left: 0; z-index: 60; display: grid; grid-template-columns: repeat(9, 20px); gap: 5px; padding: 8px; border: 1px solid var(--line-strong, rgba(255, 255, 255, .13)); border-radius: 10px; background: var(--panel-raised, #1a1e24); box-shadow: 0 16px 40px rgba(0, 0, 0, .4); }
+.custom-color-code { cursor: pointer; font-family: var(--font-mono, monospace); font-size: 12px; color: var(--muted); }
+.custom-color-input { width: 86px; height: 30px; padding: 0 8px; border: 1px solid var(--line, rgba(255, 255, 255, .07)); border-radius: 8px; background: var(--panel-raised); color: var(--text); font-family: var(--font-mono, monospace); font-size: 12px; outline: none; }
+.custom-color-input--invalid { border-color: var(--danger); }
+.custom-color-palette { position: absolute; top: calc(100% + 6px); left: 0; z-index: 60; display: grid; grid-template-columns: repeat(9, 20px); gap: 5px; padding: 8px; border: 1px solid var(--line-strong, rgba(255, 255, 255, .13)); border-radius: 10px; background: var(--panel-raised); box-shadow: 0 16px 40px rgba(0, 0, 0, .4); }
 .custom-color-pick { width: 20px; height: 20px; padding: 0; border: 1px solid rgba(0, 0, 0, .25); border-radius: 6px; cursor: pointer; }
-.custom-color-pick--active { outline: 2px solid var(--accent, var(--blue, #3d8bfd)); outline-offset: 1px; }
+.custom-color-pick--active { outline: 2px solid var(--accent, var(--blue)); outline-offset: 1px; }
 </style>

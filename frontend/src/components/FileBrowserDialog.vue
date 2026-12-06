@@ -139,7 +139,6 @@ async function load(path?: string, options: { record?: boolean; keepFilter?: boo
   }
 }
 
-// подсветка нового файла
 const revealedName = ref('')
 
 function revealRequestedEntry() {
@@ -299,7 +298,6 @@ async function deleteEntry(entry: FileBrowserEntry) {
   }
 }
 
-// адресная строка
 
 async function startAddressEdit() {
   addressDraft.value = currentPath.value
@@ -329,7 +327,6 @@ async function applyAddress() {
   await navigateTo(expandTilde(raw))
 }
 
-// крошки
 
 function crumbs(): Array<{ label: string; path: string }> {
   const raw = currentPath.value
@@ -351,7 +348,6 @@ function crumbs(): Array<{ label: string; path: string }> {
   return result
 }
 
-// навигация по списку
 
 function entryPath(entry: FileBrowserEntry): string {
   const base = currentPath.value.replace(/[\\/]+$/, '')
@@ -788,7 +784,6 @@ function formatDate(entry: FileBrowserEntry): string {
   return new Date(entry.modified_at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 }
 
-// клавиатура и мышь
 
 function isFormField(target: EventTarget | null): boolean {
   return target instanceof HTMLElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)

@@ -1,4 +1,3 @@
-// рендерит скин, плащ и элитры в WebGL
 export type SkinModel = 'classic' | 'slim'
 export type BackEquipment = 'cape' | 'elytra' | null
 

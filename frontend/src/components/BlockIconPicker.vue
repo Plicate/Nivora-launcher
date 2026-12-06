@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
 import { composedBlockIcon } from '../services/blockIcon'
 import type { InstanceIconBlock } from '../types'
@@ -17,7 +17,9 @@ const emit = defineEmits<{ 'update:modelValue': [value: string] }>()
 
 const open = ref(false)
 const root = ref<HTMLElement | null>(null)
+const pop = ref<HTMLElement | null>(null)
 const query = ref('')
+const popStyle = ref<Record<string, string>>({})
 
 const selected = computed(() => props.blocks.find((block) => block.id === props.modelValue))
 
@@ -64,26 +66,70 @@ function toggle() {
   if (open.value) query.value = ''
 }
 
-function onDocumentPointer(event: MouseEvent) {
-  if (root.value && !root.value.contains(event.target as Node)) open.value = false
+function placePopup() {
+  const trigger = root.value
+  if (!trigger) return
+  const rect = trigger.getBoundingClientRect()
+  const width = Math.max(Math.round(rect.width), 320)
+  const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))
+  const below = Math.max(0, window.innerHeight - rect.bottom - 12)
+  const above = Math.max(0, rect.top - 12)
+  const height = Math.max(320, Math.min(460, Math.max(below, above)))
+  const openAbove = below < 320 && above > below
+  const top = openAbove
+    ? Math.max(8, rect.top - height - 8)
+    : Math.min(window.innerHeight - height - 8, rect.bottom + 8)
+  popStyle.value = {
+    top: `${Math.round(top)}px`,
+    left: `${Math.round(left)}px`,
+    width: `${width}px`,
+    maxHeight: `${Math.round(height)}px`,
+    transformOrigin: openAbove ? 'bottom left' : 'top left',
+  }
 }
 
-function onKeydown(event: KeyboardEvent) {
+function onDocumentPointer(event: MouseEvent) {
+  const target = event.target as Node
+  if (root.value?.contains(target) || pop.value?.contains(target)) return
+  open.value = false
+}
+
+function onDocumentKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape' && open.value) {
     open.value = false
     event.stopPropagation()
   }
 }
 
-onMounted(() => document.addEventListener('mousedown', onDocumentPointer))
+function onWindowResize() {
+  if (open.value) placePopup()
+}
+
+watch(
+  open,
+  (value) => {
+    if (value) {
+      query.value = ''
+      void nextTick(placePopup)
+    }
+  },
+)
+
+onMounted(() => {
+  document.addEventListener('mousedown', onDocumentPointer)
+  document.addEventListener('keydown', onDocumentKeydown, true)
+  window.addEventListener('resize', onWindowResize)
+})
 onBeforeUnmount(() => {
   document.removeEventListener('mousedown', onDocumentPointer)
+  document.removeEventListener('keydown', onDocumentKeydown, true)
+  window.removeEventListener('resize', onWindowResize)
   composeCancelled = true
 })
 </script>
 
 <template>
-  <div ref="root" class="block-icon-picker" @keydown="onKeydown">
+  <div ref="root" class="block-icon-picker">
     <button
       type="button"
       class="block-icon-trigger"
@@ -102,8 +148,9 @@ onBeforeUnmount(() => {
       <Icon name="arrow-down" :size="14" class="block-icon-trigger-caret" :class="{ 'block-icon-trigger-caret--open': open }" />
     </button>
 
+    <Teleport to="body">
     <Transition name="block-icon-pop">
-      <div v-if="open" class="block-icon-pop" role="dialog" aria-label="Выбор иконки-блока">
+      <div v-if="open" ref="pop" class="block-icon-pop" :style="popStyle" role="dialog" aria-label="Выбор иконки-блока">
         <label class="block-icon-search">
           <Icon name="search" :size="13" />
           <input v-model="query" type="text" placeholder="Найти блок…" spellcheck="false" />
@@ -140,5 +187,6 @@ onBeforeUnmount(() => {
         <p v-else-if="!filtered.length" class="muted block-picker-hint">Блоков по запросу «{{ query }}» не нашлось.</p>
       </div>
     </Transition>
+    </Teleport>
   </div>
 </template>

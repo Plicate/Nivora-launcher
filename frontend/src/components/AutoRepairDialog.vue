@@ -229,7 +229,7 @@ function relaunch() {
 .auto-repair-subtitle { display: block; margin-top: 4px; color: var(--muted); font-size: 11px; }
 .auto-repair-empty { margin-top: 16px; }
 .auto-repair-issues { display: grid; gap: 12px; margin-top: 16px; }
-.auto-repair-issue { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--line); border-left: 3px solid color-mix(in srgb, var(--danger, #ff657a) 55%, transparent); border-radius: var(--radius-control, 10px); background: var(--panel-soft); }
+.auto-repair-issue { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--line); border-left: 3px solid color-mix(in srgb, var(--danger) 55%, transparent); border-radius: var(--radius-control, 10px); background: var(--panel-soft); }
 .auto-repair-issue header { display: grid; gap: 3px; }
 .auto-repair-issue header strong { font-size: 13px; }
 .auto-repair-issue header span { color: var(--quiet); font-size: 12px; line-height: 1.55; }
@@ -251,6 +251,6 @@ function relaunch() {
 .auto-repair-results li span { display: grid; gap: 2px; }
 .auto-repair-results small { color: var(--muted); font-size: 11px; line-height: 1.45; }
 .auto-repair-result--ok { color: var(--success, #9bac78); }
-.auto-repair-result--failed { color: var(--danger, #ff657a); }
+.auto-repair-result--failed { color: var(--danger); }
 .auto-repair-results strong { color: var(--text); font-size: 12px; }
 </style>

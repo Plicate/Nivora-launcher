@@ -600,6 +600,7 @@ impl GameLauncher {
         let mut captured: Vec<String> = Vec::new();
         let mut wrong_nvidia_renderer = false;
         let mut java_argument_files: Vec<JavaArgumentFile> = Vec::new();
+        let map_argument_paths = security::sandbox_maps_instance_paths(launch_settings);
         let original_command = command.clone();
         let mut launch_command = command.clone();
         let mut process_command = launch_command.clone();
@@ -667,6 +668,7 @@ impl GameLauncher {
                                 &command[1..],
                                 &install.instance_dir,
                                 Some(&roots.data_home),
+                                map_argument_paths,
                             ) {
                                 Ok(argument_file) => {
                                     launch_command =
@@ -732,12 +734,23 @@ impl GameLauncher {
                     &command[1..],
                     &install.instance_dir,
                     Some(&roots.data_home),
+                    map_argument_paths,
                 )?;
+                event(&format!(
+                    "Argument file: {}, аргументов JVM: {}",
+                    if argument_file.path.is_none() {
+                        "memfd (/proc/self/fd)"
+                    } else {
+                        "файл в .trial-cell/tmp"
+                    },
+                    command.len() - 1
+                ));
                 launch_command = vec![command[0].clone(), argument_file.argument.clone()];
                 process_command = launch_command.clone();
                 java_argument_files.push(argument_file);
                 current_argument_file = Some(java_argument_files.len() - 1);
             }
+            let prepare_started = std::time::Instant::now();
             let prepared = security::prepare_process(
                 &process_command,
                 &install.instance_dir,
@@ -748,6 +761,20 @@ impl GameLauncher {
                     .and_then(|file| file.fd),
                 current_argument_file.map(|_| JAVA_ARGUMENT_FILE_TARGET),
             )?;
+            event(&format!(
+                "Подготовка запуска: {} мс, изоляция: {}",
+                prepare_started.elapsed().as_millis(),
+                if prepared
+                    .command
+                    .first()
+                    .map(|value| value.ends_with("bwrap"))
+                    .unwrap_or(false)
+                {
+                    "bubblewrap"
+                } else {
+                    "без bubblewrap"
+                }
+            ));
             if let Some(warning) = &prepared.warning {
                 event(&format!("Безопасность: {warning}"));
             }
@@ -803,6 +830,7 @@ impl GameLauncher {
                                             &native_command[1..],
                                             &install.instance_dir,
                                             Some(&roots.data_home),
+                                            map_argument_paths,
                                         )?);
                                     }
                                     Ok(native_command)
@@ -903,6 +931,7 @@ impl GameLauncher {
                                 &retry_command[1..],
                                 &install.instance_dir,
                                 Some(&roots.data_home),
+                                security::sandbox_maps_instance_paths(&retry_settings),
                             )?);
                         }
                         let retry_prepared = security::prepare_process(
@@ -993,6 +1022,13 @@ impl GameLauncher {
         for mut argument_file in java_argument_files {
             argument_file.close();
         }
+        let _ = fs::remove_file(
+            install
+                .instance_dir
+                .join(security::CELL_DIRECTORY)
+                .join("tmp")
+                .join(".trial-launcher-java-args"),
+        );
         optimization::record_launch_end(
             &install.instance_dir,
             launch_id,

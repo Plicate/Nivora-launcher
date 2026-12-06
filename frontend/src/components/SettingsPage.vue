@@ -60,7 +60,7 @@ const updaterVersion = ref('')
 const updaterNotes = ref('')
 const updaterProgressDownloaded = ref(0)
 const updaterProgressTotal = ref(0)
-// ручная ссылка используется, если у релиза нет подписанного пакета обновления
+// ручная ссылка используется, если у релиза нет пакета с контрольной суммой
 const updaterManualUrl = ref('')
 const { checkLauncherUpdates, installLauncherUpdate } = createLauncherUpdates({
   updaterBusy,
@@ -402,6 +402,10 @@ async function runOverlaySelfTest() {
                      <div class="hotkey-grid">
                        <label class="field"><span>Клавиша оверлея</span><HotkeyInput v-model="model.settingsDraft.overlay_settings.hotkey_overlay" :disabled="!model.settingsDraft.overlay_settings.enabled" default-hint="по умолчанию Ctrl+Shift+O" /></label>
                        <label class="field"><span>Клавиша записи</span><HotkeyInput v-model="model.settingsDraft.overlay_settings.hotkey_recording" :disabled="!model.settingsDraft.overlay_settings.enabled" default-hint="по умолчанию F7" /></label>
+                       <label class="workspace-check"><input v-model="model.settingsDraft.overlay_settings.clip_buffer_enabled" type="checkbox" :disabled="!model.settingsDraft.overlay_settings.enabled" /><span><strong>Буфер клипов</strong><small>Игра пишется в кольцевой буфер; по клавише сохраняются последние {{ model.settingsDraft.overlay_settings.clip_length_seconds }} секунд</small></span></label>
+                       <label class="field"><span>Клавиша клипа</span><HotkeyInput v-model="model.settingsDraft.overlay_settings.hotkey_clip" :disabled="!model.settingsDraft.overlay_settings.enabled || !model.settingsDraft.overlay_settings.clip_buffer_enabled" default-hint="по умолчанию F8" /></label>
+                     <div class="field"><span>Длина буфера клипов, с</span><NumericStepper v-model="model.settingsDraft.overlay_settings.clip_buffer_seconds" :min="30" :max="600" :step="10" :disabled="!model.settingsDraft.overlay_settings.enabled || !model.settingsDraft.overlay_settings.clip_buffer_enabled" aria-label="Длина буфера клипов" /></div>
+                     <div class="field"><span>Длина клипа, с</span><NumericStepper v-model="model.settingsDraft.overlay_settings.clip_length_seconds" :min="5" :max="60" :step="5" :disabled="!model.settingsDraft.overlay_settings.enabled || !model.settingsDraft.overlay_settings.clip_buffer_enabled" aria-label="Длина клипа" /></div>
                      </div>
                      <div class="field"><span>Кодировщик</span><CustomSelect v-model="model.settingsDraft.overlay_settings.recording_encoder" :options="recordingEncoderOptions" :disabled="!model.settingsDraft.overlay_settings.enabled" /></div>
                      <div class="field"><span>Контейнер</span><CustomSelect v-model="model.settingsDraft.overlay_settings.recording_container" :options="recordingContainerOptions" :disabled="!model.settingsDraft.overlay_settings.enabled" /></div>

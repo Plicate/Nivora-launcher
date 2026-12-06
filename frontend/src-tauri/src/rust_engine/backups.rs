@@ -711,7 +711,11 @@ fn restore_entries(
     }
     for entry in &names {
         let parts: Vec<&str> = entry.split('/').collect();
-        if entry.starts_with("__") || parts.contains(&"..") || entry.starts_with('/') {
+        if entry.starts_with("__")
+            || entry.contains('\\')
+            || parts.contains(&"..")
+            || entry.starts_with('/')
+        {
             return Err(err("Резервная копия содержит небезопасные пути"));
         }
     }

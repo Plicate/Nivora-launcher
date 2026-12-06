@@ -1,13 +1,13 @@
 // выбор Java, проверка песочницы и каталог серверных ядер
 use regex::Regex;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use super::state::{MAX_SETTINGS_JSON_BYTES, launcher_roots};
+use super::state::{launcher_roots, MAX_SETTINGS_JSON_BYTES};
 
 const SERVER_CORES: [[&str; 4]; 12] = [
     [
@@ -193,6 +193,128 @@ fn parse_xrandr_current(text: &str) -> Option<i64> {
     highest_refresh_hz(rates)
 }
 
+/// резервный источник частоты: текущие режимы активных коннекторов DRM.
+/// Работает и под X11, и под Wayland, когда compositor-утилиты не стоят
+/// или xrandr смотрит в XWayland с фиктивной частотой
+#[cfg(target_os = "linux")]
+fn drm_display_refresh_hz() -> Option<i64> {
+    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+    let mut rates = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        // card0-DP-1: только коннекторы, у самой карты modes нет
+        if !name.starts_with("card") || !name.contains('-') {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(entry.path().join("modes")) else {
+            continue;
+        };
+        if let Some(rate) = parse_drm_modes_current(&text) {
+            rates.push(Some(rate));
+        }
+    }
+    highest_refresh_hz(rates)
+}
+
+/// строка режима вида "2560x1440 144.00 2560 2608 ... +hsync +vsync"
+fn parse_drm_modes_current(text: &str) -> Option<i64> {
+    highest_refresh_hz(text.lines().filter_map(|line| {
+        let mut tokens = line.split_whitespace();
+        let resolution = tokens.next()?;
+        if !resolution.contains('x') {
+            return None;
+        }
+        tokens.next().and_then(parse_refresh_token).map(Some)
+    }))
+}
+
+/// максимальная частота панели из всех её режимов, не только текущего:
+/// панель может уметь 144 Гц, работая при этом на 60
+#[cfg(target_os = "linux")]
+pub(crate) fn display_max_refresh_hz() -> Option<i64> {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        if let Ok(output) = super::platform::command("wlr-randr").output() {
+            if output.status.success() {
+                if let Some(rate) = parse_wlr_randr_max(&String::from_utf8_lossy(&output.stdout)) {
+                    return Some(rate);
+                }
+            }
+        }
+        if let Ok(output) = super::platform::command("kscreen-doctor")
+            .arg("-o")
+            .output()
+        {
+            if output.status.success() {
+                if let Some(rate) = parse_kscreen_max(&String::from_utf8_lossy(&output.stdout)) {
+                    return Some(rate);
+                }
+            }
+        }
+        return display_refresh_hz();
+    }
+
+    if std::env::var_os("DISPLAY").is_none() {
+        return None;
+    }
+    if let Ok(output) = super::platform::command("xrandr").arg("--current").output() {
+        if output.status.success() {
+            if let Some(rate) = parse_xrandr_max(&String::from_utf8_lossy(&output.stdout)) {
+                return Some(rate);
+            }
+        }
+    }
+    display_refresh_hz()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn display_max_refresh_hz() -> Option<i64> {
+    display_refresh_hz()
+}
+
+/// все частоты подключённых выходов xrandr, а не только помеченный режим
+fn parse_xrandr_max(text: &str) -> Option<i64> {
+    let mut rates = Vec::new();
+    let mut in_connected_output = false;
+    for line in text.lines() {
+        if !line.starts_with(' ') {
+            in_connected_output = line.contains(" connected ");
+            continue;
+        }
+        if !in_connected_output {
+            continue;
+        }
+        rates.extend(line.split_whitespace().filter_map(parse_refresh_token));
+    }
+    highest_refresh_hz(rates.into_iter().map(Some))
+}
+
+/// частота каждого режима wlr-randr, не только помеченного current
+fn parse_wlr_randr_max(text: &str) -> Option<i64> {
+    highest_refresh_hz(text.lines().filter_map(|line| {
+        if !line.to_ascii_lowercase().contains("hz") {
+            return None;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        tokens
+            .iter()
+            .position(|token| token.eq_ignore_ascii_case("hz"))
+            .and_then(|index| index.checked_sub(1))
+            .and_then(|index| parse_refresh_token(tokens[index]))
+            .map(Some)
+    }))
+}
+
+/// частота каждого режима kscreen-doctor из маркера "@"
+fn parse_kscreen_max(text: &str) -> Option<i64> {
+    highest_refresh_hz(text.split_whitespace().filter_map(|token| {
+        token
+            .split_once('@')
+            .and_then(|(_, rate)| parse_refresh_token(rate))
+            .map(Some)
+    }))
+}
+
 #[cfg(target_os = "linux")]
 fn linux_display_refresh_hz() -> Option<i64> {
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
@@ -210,30 +332,34 @@ fn linux_display_refresh_hz() -> Option<i64> {
             .output()
         {
             if output.status.success() {
-                return parse_kscreen_current(&String::from_utf8_lossy(&output.stdout));
+                if let Some(rate) = parse_kscreen_current(&String::from_utf8_lossy(&output.stdout))
+                {
+                    return Some(rate);
+                }
             }
         }
-        return None;
+        return drm_display_refresh_hz();
     }
 
     if std::env::var_os("DISPLAY").is_none() {
         return None;
     }
-    let output = super::platform::command("xrandr")
-        .arg("--current")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+    if let Ok(output) = super::platform::command("xrandr").arg("--current").output() {
+        if output.status.success() {
+            if let Some(rate) = parse_xrandr_current(&String::from_utf8_lossy(&output.stdout)) {
+                return Some(rate);
+            }
+        }
     }
-    parse_xrandr_current(&String::from_utf8_lossy(&output.stdout))
+
+    drm_display_refresh_hz()
 }
 
 #[cfg(target_os = "windows")]
 fn windows_display_refresh_hz() -> Option<i64> {
     use windows_sys::Win32::Graphics::Gdi::{
-        DEVMODEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW, DM_DISPLAYFREQUENCY,
-        ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW, EnumDisplaySettingsW,
+        EnumDisplayDevicesW, EnumDisplaySettingsW, DEVMODEW, DISPLAY_DEVICEW,
+        DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DM_DISPLAYFREQUENCY, ENUM_CURRENT_SETTINGS,
     };
 
     let mut rates = Vec::new();
@@ -453,7 +579,11 @@ fn err(message: &str) -> String {
 }
 
 fn java_executable_name() -> &'static str {
-    if cfg!(windows) { "java.exe" } else { "java" }
+    if cfg!(windows) {
+        "java.exe"
+    } else {
+        "java"
+    }
 }
 
 fn discover_java_paths() -> Vec<PathBuf> {
@@ -737,6 +867,37 @@ mod tests {
         assert_eq!(valid_refresh_hz(1000.0), None);
         assert_eq!(highest_refresh_hz([None, Some(1), Some(144)]), Some(144));
         assert_eq!(highest_refresh_hz([None, Some(1)]), None);
+    }
+
+    #[test]
+    fn drm_modes_current_reads_active_rate() {
+        assert_eq!(
+            parse_drm_modes_current(
+                "2560x1440 144.00 2560 2608 2640 2720 1440 1443 1448 1481 +hsync +vsync\n\
+                 1920x1080 60.00 1920 2008 2052 2088 1080 1083 1088 1092 +hsync +vsync\n",
+            ),
+            Some(144)
+        );
+        assert_eq!(parse_drm_modes_current(""), None);
+        assert_eq!(parse_drm_modes_current("card0 no mode here"), None);
+    }
+
+    #[test]
+    fn max_refresh_parsers_read_all_modes() {
+        let xrandr = "Screen 0: minimum 8 x 8, current 2560 x 1440\nDP-1 connected primary 2560x1440+0+0 (normal) 597mm x 336mm\n  2560x1440    144.00*+ 119.88  60.00\n  1920x1080     60.00  59.94\n";
+        assert_eq!(parse_xrandr_max(xrandr), Some(144));
+        assert_eq!(parse_xrandr_max("DP-1 disconnected\n  60.00\n"), None);
+        assert_eq!(
+            parse_wlr_randr_max(
+                "DP-1 \"Display\"\n  2560x1440 px, 60.000000 Hz (current, preferred)\n  2560x1440 px, 144.000000 Hz\n",
+            ),
+            Some(144)
+        );
+        assert_eq!(
+            parse_kscreen_max("Modes: 3840x2160@144 3840x2160@60"),
+            Some(144)
+        );
+        assert_eq!(parse_kscreen_max("no markers"), None);
     }
 
     #[test]

@@ -1,4 +1,3 @@
-import { check as checkForAppUpdate } from '@tauri-apps/plugin-updater'
 import { relaunch } from '@tauri-apps/plugin-process'
 import type { Ref } from 'vue'
 import type { PluginUiTone } from '../../../plugins/api'
@@ -28,25 +27,30 @@ export function createLauncherUpdates(deps: {
     showToast,
     errorMessage,
   } = deps
-  let pendingAppUpdate: any = null
-  let pendingPacmanUpdate: { url: string; signatureUrl: string; version: string } | null = null
+  let pendingUpdate: { url: string; sha256: string; version: string; quitAfter: boolean } | null = null
 
-  function pacmanPackageAsset(release: RemoteReleaseInfo): { pkg: { name: string; url: string }; sig: { name: string; url: string } } | null {
-    const pkg = release.assets.find((asset) => asset.name.endsWith('.pkg.tar.zst'))
-    if (!pkg) return null
-    const sig = release.assets.find((asset) => asset.name === `${pkg.name}.sig`)
-    return sig ? { pkg, sig } : null
+  function installChannelText(channel: string): string {
+    if (channel === 'pacman') return 'Пакет установится автоматически через pacman, система спросит пароль администратора.'
+    if (channel === 'rpm') return 'Пакет установится автоматически через rpm, система спросит пароль администратора.'
+    if (channel === 'deb') return 'Пакет установится автоматически через dpkg, система спросит пароль администратора.'
+    if (channel === 'installer') return 'Установщик скачается, проверится и запустится в тихом режиме, лаунчер закроется.'
+    return 'Установщик можно скачать со страницы релизов.'
   }
 
-  function announcePacmanFallback(release: RemoteReleaseInfo) {
-    const asset = release.package_channel === 'pacman' ? pacmanPackageAsset(release) : null
-    if (asset) {
-      pendingPacmanUpdate = { url: asset.pkg.url, signatureUrl: asset.sig.url, version: release.latest_version }
-      updaterStatus.value = `Доступна версия ${release.latest_version}. Пакет обновления установится автоматически через pacman.`
+  function announceUpdate(release: RemoteReleaseInfo) {
+    const asset = release.install_asset
+    if (asset && asset.sha256) {
+      pendingUpdate = {
+        url: asset.url,
+        sha256: asset.sha256,
+        version: release.latest_version,
+        quitAfter: release.package_channel === 'installer',
+      }
+      updaterStatus.value = `Доступна версия ${release.latest_version}. ${installChannelText(release.package_channel)}`
       return
     }
-    pendingPacmanUpdate = null
-    updaterStatus.value = `Доступна версия ${release.latest_version}. Для этой сборки нет подписанного пакета самообновления — установщик можно скачать со страницы релизов.`
+    pendingUpdate = null
+    updaterStatus.value = `Доступна версия ${release.latest_version}. Для этой сборки нет пакета с контрольной суммой — установщик можно скачать со страницы релизов.`
   }
 
 function inDesktopTauri(): boolean {
@@ -56,8 +60,7 @@ function inDesktopTauri(): boolean {
 async function checkRemoteReleaseFallback(showToastOnNoUpdate = true): Promise<boolean> {
   const release = await bridge.checkRemoteRelease()
   if (!release.update_available) {
-    pendingAppUpdate = null
-    pendingPacmanUpdate = null
+    pendingUpdate = null
     updaterVersion.value = ''
     updaterNotes.value = ''
     updaterManualUrl.value = ''
@@ -70,22 +73,7 @@ async function checkRemoteReleaseFallback(showToastOnNoUpdate = true): Promise<b
   updaterVersion.value = release.latest_version
   updaterNotes.value = release.notes || ''
   updaterManualUrl.value = release.release_url
-  pendingAppUpdate = null
-  try {
-    const update = await checkForAppUpdate()
-    if (update) {
-      pendingAppUpdate = update
-      updaterManualUrl.value = ''
-      updaterVersion.value = String(update.version || release.latest_version)
-      updaterNotes.value = String(update.body || release.notes || '')
-      updaterStatus.value = `Доступна версия ${updaterVersion.value}.`
-    } else {
-      announcePacmanFallback(release)
-    }
-  } catch {
-    // GitHub Releases API remains the source of truth when a signed updater JSON is absent or invalid.
-    announcePacmanFallback(release)
-  }
+  announceUpdate(release)
   if (!alreadyAnnounced) showToast(`Найдена версия ${release.latest_version}`)
   return true
 }
@@ -101,59 +89,22 @@ async function checkLauncherUpdates(showToastOnNoUpdate = true) {
   updaterProgressTotal.value = 0
   try {
     return await checkRemoteReleaseFallback(showToastOnNoUpdate)
-  } catch (releaseError) {
-    try {
-      const update = await checkForAppUpdate()
-      if (!update) throw new Error('Подписанный пакет обновления не найден')
-      pendingAppUpdate = update
-      updaterManualUrl.value = ''
-      updaterVersion.value = String(update.version || '')
-      updaterNotes.value = String(update.body || '')
-      updaterStatus.value = `Доступна версия ${updaterVersion.value || 'новее текущей'}.`
-      showToast(`Найдена версия ${updaterVersion.value || 'новее текущей'}`)
-      return true
-    } catch (updaterError) {
-      const message = `Не удалось проверить релиз: ${errorMessage(releaseError)}. Подписанное самообновление тоже недоступно: ${errorMessage(updaterError)}`
-      updaterStatus.value = message
-      if (showToastOnNoUpdate) showToast(message)
-      return false
-    }
+  } catch (error) {
+    const message = `Не удалось проверить релиз: ${errorMessage(error)}`
+    updaterStatus.value = message
+    if (showToastOnNoUpdate) showToast(message)
+    return false
   } finally {
     updaterBusy.value = false
   }
 }
 
 async function installLauncherUpdate() {
-  if (!pendingAppUpdate && pendingPacmanUpdate) {
-    const pacman = pendingPacmanUpdate
-    if (!(await confirmDialog(`Установить обновление ${pacman.version}?`, {
-      title: 'Самообновление Nivora Launcher',
-      detail: 'Лаунчер скачает подписанный пакет обновления и установит его через pacman. Система запросит пароль администратора.',
-      confirmLabel: 'Установить',
-    }))) return
-    updaterBusy.value = true
-    updaterProgressDownloaded.value = 0
-    updaterProgressTotal.value = 0
-    updaterStatus.value = `Загружаю пакет обновления ${pacman.version}…`
-    try {
-      await bridge.installRemoteRelease({ url: pacman.url, signature_url: pacman.signatureUrl, version: pacman.version })
-      updaterStatus.value = 'Обновление установлено. Перезапускаю лаунчер…'
-      showToast('Обновление установлено, перезапуск…')
-      pendingPacmanUpdate = null
-      await relaunch()
-    } catch (error) {
-      updaterStatus.value = errorMessage(error)
-      showToast(errorMessage(error), 'danger')
-    } finally {
-      updaterBusy.value = false
-    }
-    return
-  }
-  if (!pendingAppUpdate) {
+  if (!pendingUpdate) {
     if (updaterManualUrl.value) {
       if (!(await confirmDialog(`Открыть страницу загрузки версии ${updaterVersion.value || 'новее текущей'}?`, {
         title: 'Самообновление Nivora Launcher',
-        detail: 'Для этой версии ещё нет автоматического обновления — установщик лежит на странице релизов GitHub.',
+        detail: 'Для этой сборки нет автоматического пакета с контрольной суммой — установщик лежит на странице релизов GitHub.',
         confirmLabel: 'Открыть страницу',
       }))) return
       try {
@@ -164,46 +115,39 @@ async function installLauncherUpdate() {
       return
     }
     const found = await checkLauncherUpdates(false)
-    if (!found || !pendingAppUpdate) return
+    if (!found || !pendingUpdate) return
   }
-  const version = updaterVersion.value || 'новая версия'
-  if (!(await confirmDialog(`Установить обновление ${version}?`, {
+  const update = pendingUpdate
+  if (!(await confirmDialog(`Установить обновление ${update.version}?`, {
     title: 'Самообновление Nivora Launcher',
-    detail: updaterNotes.value || 'После установки приложение перезапустится автоматически.',
+    detail: 'Лаунчер скачает пакет обновления, проверит его по контрольной сумме sha256 и установит. На Linux система запросит пароль администратора.',
     confirmLabel: 'Установить',
   }))) return
   updaterBusy.value = true
-  updaterStatus.value = `Загружаю ${version}…`
+  updaterStatus.value = update.quitAfter
+    ? 'Скачиваю установщик обновления…'
+    : `Загружаю пакет обновления ${update.version}…`
   updaterProgressDownloaded.value = 0
   updaterProgressTotal.value = 0
   try {
-    await pendingAppUpdate.downloadAndInstall((event: any) => {
-      const phase = String(event?.event || '')
-      if (phase === 'Started') {
-        updaterProgressTotal.value = Number(event?.data?.contentLength || 0)
-        updaterProgressDownloaded.value = 0
-        updaterStatus.value = `Загрузка ${version} началась.`
-      } else if (phase === 'Progress') {
-        updaterProgressDownloaded.value += Number(event?.data?.chunkLength || 0)
-        updaterStatus.value = updaterProgressTotal.value > 0
-          ? `Скачано ${Math.min(updaterProgressDownloaded.value, updaterProgressTotal.value)} из ${updaterProgressTotal.value} байт.`
-          : 'Скачиваю обновление…'
-      } else if (phase === 'Finished') {
-        updaterStatus.value = 'Пакет обновления скачан, устанавливаю…'
-      }
-    })
+    await bridge.installRemoteRelease({ url: update.url, sha256: update.sha256, version: update.version })
+    pendingUpdate = null
     updaterStatus.value = 'Обновление установлено. Перезапускаю лаунчер…'
     showToast('Обновление установлено, перезапуск…')
     await relaunch()
   } catch (error) {
-    updaterStatus.value = errorMessage(error)
-    showToast(errorMessage(error))
+    const message = errorMessage(error)
+    if (update.quitAfter && !/[а-яё]/i.test(message)) {
+      updaterStatus.value = 'Установщик запущен в тихом режиме, лаунчер закроется.'
+      showToast('Установка запущена')
+      return
+    }
+    updaterStatus.value = message
+    showToast(message, 'danger')
   } finally {
     updaterBusy.value = false
   }
 }
-
-
 
   return { inDesktopTauri, checkLauncherUpdates, installLauncherUpdate }
 }

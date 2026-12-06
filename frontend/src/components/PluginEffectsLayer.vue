@@ -12,6 +12,7 @@ const overlay = computed(() => (store.effects.length ? store.effects[store.effec
 const hudWidgets = computed(() => store.hud)
 const hasBehind = computed(() => store.emitters.some((emitter) => emitter.layer === 'behind'))
 const hasAbove = computed(() => store.emitters.some((emitter) => emitter.layer === 'above'))
+const effectsActive = computed(() => hasBehind.value || hasAbove.value || store.bursts.length > 0)
 
 const wallpaperStyle = computed(() => {
   const entry = wallpaper.value
@@ -240,6 +241,10 @@ function drawShape(ctx: CanvasRenderingContext2D, shape: string, x: number, y: n
 }
 
 function step(now: number): void {
+  if (!effectsActive.value || document.hidden) {
+    rafId = 0
+    return
+  }
   rafId = requestAnimationFrame(step)
   const dt = Math.min(0.05, (now - lastFrame) / 1000) || 0.016
   lastFrame = now
@@ -356,22 +361,32 @@ function syncCanvases(): void {
   }
 }
 
+function ensureLoop(): void {
+  if (!rafId && effectsActive.value && !document.hidden) {
+    lastFrame = performance.now()
+    rafId = requestAnimationFrame(step)
+  }
+}
+
 onMounted(() => {
   syncCanvases()
   window.addEventListener('resize', syncCanvases)
-  lastFrame = performance.now()
-  rafId = requestAnimationFrame(step)
+  document.addEventListener('visibilitychange', ensureLoop)
+  ensureLoop()
 })
 
 onBeforeUnmount(() => {
   cancelAnimationFrame(rafId)
+  rafId = 0
   window.removeEventListener('resize', syncCanvases)
+  document.removeEventListener('visibilitychange', ensureLoop)
   particlesByEmitter.clear()
   particlesByBurst.clear()
 })
 
 watch(hasBehind, () => syncCanvases())
 watch(hasAbove, () => syncCanvases())
+watch(effectsActive, () => ensureLoop())
 </script>
 
 <template>
@@ -399,7 +414,7 @@ watch(hasAbove, () => syncCanvases())
 .plugin-particles-canvas--behind { z-index: 0; }
 .plugin-particles-canvas--above { z-index: 50; }
 .plugin-effect-overlay { position: fixed; z-index: 40; inset: 0; pointer-events: none; opacity: var(--plugin-noise-opacity, 1); }
-.plugin-hud-widget { position: fixed; z-index: 24; pointer-events: auto; max-height: 70vh; overflow: auto; color: var(--text, #e8edf7); }
+.plugin-hud-widget { position: fixed; z-index: 24; pointer-events: auto; max-height: 70vh; overflow: auto; color: var(--text); }
 .plugin-hud-widget--top-left { top: 0; left: 0; }
 .plugin-hud-widget--top-right { top: 0; right: 0; }
 .plugin-hud-widget--bottom-left { bottom: 0; left: 0; }

@@ -102,10 +102,10 @@ function onKeydown(event: KeyboardEvent) {
 
 <style scoped>
 .custom-slider { position: relative; height: 22px; flex: 1 1 auto; min-width: 0; touch-action: none; cursor: pointer; outline: none; }
-.custom-slider-track { position: absolute; left: 0; right: 0; top: 50%; height: 5px; transform: translateY(-50%); border-radius: 999px; background: color-mix(in srgb, var(--text, #fff) 10%, transparent); }
-.custom-slider-fill { position: absolute; left: 0; top: 50%; height: 5px; transform: translateY(-50%); border-radius: 999px; background: var(--accent, var(--blue, #3d8bfd)); }
+.custom-slider-track { position: absolute; left: 0; right: 0; top: 50%; height: 5px; transform: translateY(-50%); border-radius: 999px; background: color-mix(in srgb, var(--text) 10%, transparent); }
+.custom-slider-fill { position: absolute; left: 0; top: 50%; height: 5px; transform: translateY(-50%); border-radius: 999px; background: var(--accent, var(--blue)); }
 .custom-slider-thumb { position: absolute; top: 50%; width: 14px; height: 14px; transform: translate(-50%, -50%); border-radius: 999px; background: #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, .35); transition: transform .15s var(--ease-spring, ease); }
 .custom-slider:hover .custom-slider-thumb { transform: translate(-50%, -50%) scale(1.12); }
-.custom-slider:focus-visible .custom-slider-thumb { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent, var(--blue, #3d8bfd)) 30%, transparent), 0 1px 4px rgba(0, 0, 0, .35); }
+.custom-slider:focus-visible .custom-slider-thumb { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent, var(--blue)) 30%, transparent), 0 1px 4px rgba(0, 0, 0, .35); }
 .custom-slider--disabled { opacity: .45; cursor: not-allowed; }
 </style>

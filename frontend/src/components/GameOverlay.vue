@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { emit } from '@tauri-apps/api/event'
-import { bridge } from '../services/bridge'
-import { toggleRecording, recordingFileName } from '../services/overlay'
+import { currentMonitor, getCurrentWindow, PhysicalPosition, PhysicalSize } from '@tauri-apps/api/window'
+import { bridge, inTauri } from '../services/bridge'
+import { toggleRecording, saveClip, recordingFileName } from '../services/overlay'
 import { consumeOverlayCloseKey } from '../services/overlayHelpers'
 import type { OverlayState } from '../types'
 
@@ -13,6 +14,7 @@ const actionMessage = ref('')
 const actionTone = ref<'ok' | 'error'>('ok')
 const clockNow = ref(new Date())
 const recordingBusy = ref(false)
+const clipBusy = ref(false)
 const modsQuery = ref('')
 const chatLines = ref<string[]>([])
 const chatCursor = ref(0)
@@ -60,6 +62,8 @@ const diskBarWidth = computed(() => {
 })
 
 const recording = computed(() => snapshot.value?.recording)
+const clips = computed(() => snapshot.value?.clips)
+const clipBufferEnabled = computed(() => overlaySettings.value?.clip_buffer_enabled !== false && overlaySettings.value?.enabled !== false)
 
 const overlaySettings = computed(() => snapshot.value?.overlay)
 
@@ -78,6 +82,7 @@ const rootClasses = computed(() => [
   {
     'overlay-root--compact': overlaySettings.value?.compact === true,
     'overlay-root--in-app': props.inApp === true,
+    'overlay-root--opaque': opaqueOverlay,
   },
 ])
 
@@ -85,6 +90,49 @@ const rootStyle = computed(() => ({
   zoom: String((overlaySettings.value?.scale || 100) / 100),
   '--overlay-panel-opacity': String((overlaySettings.value?.opacity ?? 96) / 100),
 }))
+
+const rootRef = ref<HTMLElement | null>(null)
+let compactWindowTimer: number | undefined
+let compactWindowObserver: ResizeObserver | null = null
+let appliedCompactKey = ''
+
+function scheduleCompactWindow(): void {
+  if (!opaqueOverlay || !inTauri()) return
+  if (compactWindowTimer !== undefined) window.clearTimeout(compactWindowTimer)
+  compactWindowTimer = window.setTimeout(() => {
+    compactWindowTimer = undefined
+    void applyCompactWindow()
+  }, 90)
+}
+
+async function applyCompactWindow(): Promise<void> {
+  if (!opaqueOverlay || !inTauri()) return
+  const rootEl = rootRef.value
+  if (!rootEl) return
+  try {
+    const monitor = await currentMonitor()
+    if (!monitor) return
+    const scale = monitor.scaleFactor && monitor.scaleFactor > 0 ? monitor.scaleFactor : 1
+    const rect = rootEl.getBoundingClientRect()
+    const width = Math.max(260, Math.ceil(rect.width * scale))
+    const height = Math.max(140, Math.ceil(rect.height * scale))
+    const zoom = (overlaySettings.value?.scale || 100) / 100
+    const gap = Math.round(16 * zoom * scale)
+    let x = monitor.position.x + gap
+    let y = monitor.position.y + gap
+    if (overlayPosition.value.includes('right')) x = monitor.position.x + monitor.size.width - width - gap
+    if (overlayPosition.value.includes('bottom')) y = monitor.position.y + monitor.size.height - height - gap
+    const key = `${width}x${height}@${x},${y}`
+    if (key === appliedCompactKey) return
+    const win = getCurrentWindow()
+    await win.setSize(new PhysicalSize(width, height))
+    await win.setPosition(new PhysicalPosition(x, y))
+    appliedCompactKey = key
+  } catch {
+  }
+}
+
+watch([overlayPosition, () => overlaySettings.value?.scale, () => overlaySettings.value?.compact], () => scheduleCompactWindow())
 
 function formatDuration(totalSeconds: number): string {
   const seconds = Math.max(0, Math.floor(totalSeconds))
@@ -121,6 +169,7 @@ function metricBytes(value: number | null | undefined): string {
 async function refreshState() {
   try {
     snapshot.value = await bridge.overlayState()
+  void syncClipBuffer()
     loadError.value = ''
   } catch (error) {
     loadError.value = error instanceof Error ? error.message : String(error)
@@ -184,6 +233,35 @@ function handleKeydown(event: KeyboardEvent) {
   if (consumeOverlayCloseKey(event, overlaySettings.value?.hotkey_overlay)) closeOverlay()
 }
 
+async function handleClipSaveClick() {
+  if (clipBusy.value) return
+  clipBusy.value = true
+  try {
+    const message = await saveClip()
+    flash(message, 'ok')
+    await refreshState()
+  } catch (error) {
+    flash(error instanceof Error ? error.message : String(error), 'error')
+  } finally {
+    clipBusy.value = false
+  }
+}
+
+let clipSyncBusy = false
+
+async function syncClipBuffer() {
+  const state = snapshot.value
+  if (!state || clipSyncBusy) return
+  const active = state.clips?.active === true
+  if (state.running && clipBufferEnabled.value && !active) {
+    clipSyncBusy = true
+    try { await bridge.clipBufferStart(state.instance?.name || '') } catch { } finally { clipSyncBusy = false }
+  } else if (!state.running && active) {
+    clipSyncBusy = true
+    try { await bridge.clipBufferStop() } catch { } finally { clipSyncBusy = false }
+  }
+}
+
 function startTimers() {
   stopTimers()
   pollTimer = window.setInterval(() => { void refreshState() }, 1000)
@@ -222,19 +300,29 @@ onMounted(() => {
   document.addEventListener('visibilitychange', handleVisibility)
   startTimers()
   void refreshState()
+  if (opaqueOverlay) {
+    scheduleCompactWindow()
+    compactWindowObserver = new ResizeObserver(() => scheduleCompactWindow())
+    if (rootRef.value) compactWindowObserver.observe(rootRef.value)
+  }
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleKeydown, true)
   document.removeEventListener('visibilitychange', handleVisibility)
   stopTimers()
+  if (compactWindowObserver) {
+    compactWindowObserver.disconnect()
+    compactWindowObserver = null
+  }
+  if (compactWindowTimer !== undefined) window.clearTimeout(compactWindowTimer)
   document.body.classList.remove('overlay-mode', 'overlay-mode--opaque')
   if (titleBeforeOverlay) document.title = titleBeforeOverlay
 })
 </script>
 
 <template>
-  <div class="overlay-root" :class="rootClasses" :style="rootStyle">
+  <div ref="rootRef" class="overlay-root" :class="rootClasses" :style="rootStyle">
     <header v-if="overlaySettings?.show_clock !== false" class="overlay-clock">
       <div class="overlay-clock__time">{{ clockLabel }}</div>
       <div class="overlay-clock__counters">
@@ -354,6 +442,9 @@ onBeforeUnmount(() => {
           <button class="overlay-button" :class="recording?.active ? 'overlay-button--stop' : 'overlay-button--start'" type="button" :disabled="recordingBusy" @click="handleRecordingClick">
             {{ recordingBusy ? '…' : recording?.active ? 'Остановить запись' : 'Начать запись' }}
           </button>
+          <button v-if="clipBufferEnabled" class="overlay-button" type="button" :disabled="clipBusy || !clips?.active" @click="handleClipSaveClick">
+            {{ clipBusy ? '…' : 'Сохранить клип' }}
+          </button>
         </div>
         <p v-if="actionMessage" class="overlay-recording__message" :class="`overlay-recording__message--${actionTone}`">{{ actionMessage }}</p>
       </section>
@@ -383,6 +474,8 @@ onBeforeUnmount(() => {
       <i aria-hidden="true">·</i>
       <kbd>{{ overlaySettings?.hotkey_recording || 'F7' }}</kbd> — запись
       <i aria-hidden="true">·</i>
+      <kbd>{{ overlaySettings?.hotkey_clip || 'F8' }}</kbd> — сохранить клип
+      <i aria-hidden="true">·</i>
       <kbd>Esc</kbd> — закрыть
     </footer>
   </div>
@@ -405,7 +498,16 @@ onBeforeUnmount(() => {
   pointer-events: none;
 }
 
-.overlay-root--in-app { background: var(--bg, #0f1115); pointer-events: auto; }
+.overlay-root--in-app { background: var(--bg); pointer-events: auto; }
+
+.overlay-root--opaque { position: fixed; inset: auto; display: flex; flex-direction: column; align-items: flex-start; width: max-content; }
+.overlay-root--opaque .overlay-system,
+.overlay-root--opaque .overlay-panel,
+.overlay-root--opaque .overlay-side,
+.overlay-root--opaque .overlay-chat,
+.overlay-root--opaque .overlay-chat__open,
+.overlay-root--opaque .overlay-idle,
+.overlay-root--opaque .overlay-hint { width: max-content; max-width: 340px; max-height: 380px; }
 .overlay-clock, .overlay-system, .overlay-panel, .overlay-side, .overlay-chat, .overlay-chat__open { pointer-events: auto; }
 
 .overlay-root, .overlay-root * { animation: none !important; transition: none !important; }
@@ -503,7 +605,7 @@ onBeforeUnmount(() => {
   font-family: var(--font-mono, monospace);
   font-size: 11px;
   line-height: 1.5;
-  color: var(--quiet, #c7c7bb);
+  color: var(--quiet);
 }
 
 .overlay-chat__empty { color: var(--muted); }

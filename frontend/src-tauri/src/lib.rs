@@ -541,9 +541,24 @@ pub fn run() {
     // переменную сам. Должно выполниться до создания первого WebView.
     #[cfg(target_os = "linux")]
     {
-        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
-            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
-            startup_trace("linux: WEBKIT_DISABLE_DMABUF_RENDERER=1 (обход пустого окна WebKitGTK)");
+        // WebKitGTK 2.44+ читает DISABLE первым и выходит, не добавив SharedMemory:
+        // transport остаётся пустым, AcceleratedBackingStore::create() даёт null и
+        // WebKitWebProcess падает SIGSEGV на первом compositing-слое (панель нового
+        // экземпляра, вкладки). Рабочий обход — FORCE_SHM: ускоренный рендер остаётся,
+        // аппаратный DMA-BUF транспорт заменяется shared memory. Выполняется до
+        // создания первого WebView; переменные пользователя не перекрываем.
+        if std::env::var_os("WEBKIT_DMABUF_RENDERER_FORCE_SHM").is_none() {
+            std::env::set_var("WEBKIT_DMABUF_RENDERER_FORCE_SHM", "1");
+            startup_trace("linux: WEBKIT_DMABUF_RENDERER_FORCE_SHM=1 (shared-memory транспорт WebKitGTK)");
+        }
+        // явный DISABLE=1 (например, из старых инструкций) на тех же версиях крашит,
+        // поэтому сбрасываем его в 0 — пустое значение тоже считается включённым
+        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER")
+            .map(|value| value.as_os_str() != std::ffi::OsStr::new("0"))
+            .unwrap_or(false)
+        {
+            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "0");
+            startup_trace("linux: WEBKIT_DISABLE_DMABUF_RENDERER сброшен в 0 (конфликт с FORCE_SHM)");
         }
     }
     #[cfg(windows)]
@@ -664,14 +679,6 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         rust_engine::events::set_event_sink(std::sync::Arc::new(move |value| {
             let _ = handle.emit("backend-event", value);
         }));
-    }
-    // ошибка конфигурации апдейтера не должна блокировать запуск
-    #[cfg(desktop)]
-    if let Err(error) = app
-        .handle()
-        .plugin(tauri_plugin_updater::Builder::new().build())
-    {
-        startup_trace(&format!("setup: updater не инициализирован: {error}"));
     }
     #[cfg(desktop)]
     app.handle().plugin(tauri_plugin_process::init())?;

@@ -517,7 +517,7 @@ onBeforeUnmount(() => {
   font-weight: 650;
 }
 .wmap-hint {
-  color: var(--muted, inherit);
+  color: var(--muted);
   font-size: 11.5px;
 }
 .wmap-beta {
@@ -534,11 +534,11 @@ onBeforeUnmount(() => {
   line-height: 1;
   padding: 3px 7px;
   border-radius: 999px;
-  border: 1px solid var(--warning, var(--muted, inherit));
-  color: var(--warning, var(--muted, inherit));
+  border: 1px solid var(--warning, var(--muted));
+  color: var(--warning, var(--muted));
 }
 .wmap-beta-info {
-  color: var(--muted, inherit);
+  color: var(--muted);
   display: inline-flex;
   cursor: help;
 }
@@ -569,7 +569,7 @@ onBeforeUnmount(() => {
   border-radius: 10px;
   border: 1px solid var(--ds-border);
   background: var(--ds-surface-2);
-  color: var(--muted, inherit);
+  color: var(--muted);
 }
 .wmap-search-field input {
   flex: 1;
@@ -577,7 +577,7 @@ onBeforeUnmount(() => {
   border: none;
   outline: none;
   background: transparent;
-  color: var(--text, inherit);
+  color: var(--text);
   font-size: 13px;
 }
 .wmap-chip {
@@ -586,7 +586,7 @@ onBeforeUnmount(() => {
   border-radius: 999px;
   border: 1px solid var(--ds-border);
   background: var(--ds-surface-2);
-  color: var(--muted, inherit);
+  color: var(--muted);
   font-size: 12px;
   cursor: pointer;
 }
@@ -668,7 +668,7 @@ onBeforeUnmount(() => {
   border-color: var(--wmap-player);
 }
 .wmap-marker--death {
-  background: var(--danger, #e5484d);
+  background: var(--danger);
 }
 .wmap-results {
   position: absolute;
@@ -687,7 +687,7 @@ onBeforeUnmount(() => {
   z-index: 3;
 }
 .wmap-results-empty {
-  color: var(--muted, inherit);
+  color: var(--muted);
   font-size: 12px;
   padding: 6px 8px;
 }
@@ -699,7 +699,7 @@ onBeforeUnmount(() => {
   border: none;
   border-radius: 8px;
   background: transparent;
-  color: var(--text, inherit);
+  color: var(--text);
   font-size: 12.5px;
   cursor: pointer;
   text-align: left;
@@ -733,7 +733,7 @@ onBeforeUnmount(() => {
   border: 1px solid var(--wmap-player);
 }
 .wmap-dot--death {
-  background: var(--danger, #e5484d);
+  background: var(--danger);
 }
 .wmap-result-name {
   flex: 1;
@@ -742,7 +742,7 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 .wmap-result-coords {
-  color: var(--muted, inherit);
+  color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
 .wmap-popup {
@@ -761,7 +761,7 @@ onBeforeUnmount(() => {
   font-size: 13px;
 }
 .wmap-popup-coords {
-  color: var(--muted, inherit);
+  color: var(--muted);
 }
 .wmap-popup-actions {
   display: flex;
@@ -770,11 +770,11 @@ onBeforeUnmount(() => {
 }
 .wmap-status,
 .wmap-error {
-  color: var(--muted, inherit);
+  color: var(--muted);
   font-size: 12.5px;
 }
 .wmap-error {
-  color: var(--danger, #e5484d);
+  color: var(--danger);
 }
 .wmap-foot {
   animation: wmap-fade-up 0.4s cubic-bezier(0.22, 1, 0.36, 1) 0.18s both;
@@ -788,7 +788,7 @@ onBeforeUnmount(() => {
   font-size: 12px;
 }
 .wmap-meta {
-  color: var(--muted, inherit);
+  color: var(--muted);
   margin-left: auto;
 }
 @keyframes wmap-scrim-in {

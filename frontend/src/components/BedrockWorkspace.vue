@@ -716,7 +716,6 @@ async function openLogArchive(id: string) {
   }
 }
 
-// скриншоты Bedrock
 const screenshots = ref<BedrockScreenshotItem[]>([])
 const screenshotsLoading = ref(false)
 const screenshotPreview = ref<{ name: string; source: string } | null>(null)
@@ -753,7 +752,6 @@ async function openScreenshot(item: BedrockScreenshotItem) {
   }
 }
 
-// резервные копии контента Bedrock
 const snapshotCategories: Array<{ id: string; label: string }> = [
   { id: 'resourcepacks', label: 'Паки ресурсов' },
   { id: 'addons', label: 'Аддоны' },

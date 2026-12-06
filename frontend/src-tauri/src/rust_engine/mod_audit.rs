@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{Cursor, Read, Seek, Write};
+use std::os::raw::{c_char, c_int, c_uint, c_ulonglong, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -96,202 +97,75 @@ struct ClassInfo {
     strings: Vec<String>,
 }
 
-struct ClassReader<'a> {
-    data: &'a [u8],
-    position: usize,
+// разбор class-файла уходит в C++ (native/mod_audit.cpp): constant pool,
+// lossy-UTF8 и наборы ссылок там же, ошибки возвращаются теми же строками
+extern "C" {
+    fn niv_modaudit_parse(
+        data: *const u8,
+        len: c_ulonglong,
+        err: *mut c_char,
+        err_cap: c_uint,
+        out_buf: *mut *mut u8,
+        out_len: *mut c_ulonglong,
+    ) -> c_int;
+    fn niv_modaudit_free(ptr: *mut c_void);
 }
 
-impl<'a> ClassReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, position: 0 }
-    }
-
-    fn take(&mut self, size: usize) -> Result<&'a [u8], String> {
-        let end = self.position + size;
-        if end > self.data.len() {
-            return Err("Повреждённый class-файл: неожиданный конец данных".to_owned());
-        }
-        let chunk = &self.data[self.position..end];
-        self.position = end;
-        Ok(chunk)
-    }
-
-    fn u1(&mut self) -> Result<u8, String> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn u2(&mut self) -> Result<u16, String> {
-        let bytes = self.take(2)?;
-        Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
-    }
+fn parse_class_error(err: &[c_char; 384]) -> String {
+    let bytes: Vec<u8> = err
+        .iter()
+        .take_while(|&&value| value != 0)
+        .map(|&value| value as u8)
+        .collect();
+    String::from_utf8(bytes).unwrap_or_else(|_| "Повреждённый class-файл".to_owned())
 }
 
-fn decode_mutf8(raw: &[u8]) -> String {
-    String::from_utf8_lossy(raw).into_owned()
-}
-
-/// разбор class-файла: строки, классы, полные ссылки на методы и поля
-fn parse_class_file(data: &[u8], entry: &str) -> Result<ClassInfo, String> {
-    let _ = entry;
-    if data.len() < 10 {
-        return Err("Повреждённый class-файл: файл слишком мал".to_owned());
+fn parse_class_file(data: &[u8], _entry: &str) -> Result<ClassInfo, String> {
+    let mut err = [0 as c_char; 384];
+    let mut out: *mut u8 = std::ptr::null_mut();
+    let mut out_len: c_ulonglong = 0;
+    let code = unsafe {
+        niv_modaudit_parse(
+            data.as_ptr(),
+            data.len() as c_ulonglong,
+            err.as_mut_ptr(),
+            err.len() as c_uint,
+            &mut out,
+            &mut out_len,
+        )
+    };
+    if code != 0 {
+        return Err(parse_class_error(&err));
     }
-    if data[..4] != CLASS_MAGIC {
-        return Err("Файл не является Java class-файлом".to_owned());
+    if out.is_null() || out_len == 0 {
+        return Err("Повреждённый class-файл: пустой вывод парсера".to_owned());
     }
-    let mut reader = ClassReader::new(&data[4..]);
-    let minor = reader.u2()?;
-    let major = reader.u2()?;
-    let count = reader.u2()?;
-    if count == 0 {
-        return Err("Повреждённый class-файл: пустой constant pool".to_owned());
-    }
-
-    let mut utf8: HashMap<u16, String> = HashMap::new();
-    let mut classes: HashMap<u16, u16> = HashMap::new();
-    let mut name_and_type: HashMap<u16, (u16, u16)> = HashMap::new();
-    let mut member_refs: Vec<(u16, u16, u8)> = Vec::new();
-    let mut string_refs: Vec<u16> = Vec::new();
-
-    let mut index: usize = 1;
-    while index < count as usize {
-        let tag = reader.u1()?;
-        match tag {
-            CP_UTF8 => {
-                let length = reader.u2()? as usize;
-                let raw = reader.take(length)?;
-                utf8.insert(index as u16, decode_mutf8(raw));
-            }
-            CP_INTEGER | CP_FLOAT => {
-                reader.take(4)?;
-            }
-            CP_LONG | CP_DOUBLE => {
-                reader.take(8)?;
-                index += 1;
-                if index >= count as usize {
-                    return Err("Повреждённый class-файл: неверный constant pool".to_owned());
-                }
-            }
-            CP_CLASS | CP_STRING | CP_METHODTYPE | CP_MODULE | CP_PACKAGE => {
-                let reference = reader.u2()?;
-                if tag == CP_CLASS {
-                    classes.insert(index as u16, reference);
-                } else if tag == CP_STRING {
-                    string_refs.push(reference);
-                }
-            }
-            CP_FIELDREF | CP_METHODREF | CP_INTERFACE_METHODREF => {
-                let class_index = reader.u2()?;
-                let nat_index = reader.u2()?;
-                member_refs.push((
-                    class_index,
-                    nat_index,
-                    if tag == CP_FIELDREF { 1 } else { 0 },
-                ));
-            }
-            CP_NAME_AND_TYPE => {
-                let name_index = reader.u2()?;
-                let descriptor_index = reader.u2()?;
-                name_and_type.insert(index as u16, (name_index, descriptor_index));
-            }
-            CP_METHODHANDLE => {
-                reader.u1()?;
-                reader.u2()?;
-            }
-            CP_DYNAMIC | CP_INVOKEDYNAMIC => {
-                reader.u2()?;
-                reader.u2()?;
-            }
-            other => return Err(format!("Повреждённый class-файл: неизвестный тег {other}")),
-        }
-        index += 1;
-    }
-
-    let utf8_value = |idx: u16| -> String { utf8.get(&idx).cloned().unwrap_or_default() };
-    let class_name = |idx: u16| -> String {
-        classes
-            .get(&idx)
-            .map(|name_index| utf8_value(*name_index))
+    let json = unsafe { std::slice::from_raw_parts(out, out_len as usize) }.to_vec();
+    unsafe { niv_modaudit_free(out as *mut c_void) };
+    let value: Value = serde_json::from_slice(&json)
+        .map_err(|_| "Повреждённый class-файл: неверный вывод парсера".to_owned())?;
+    let strings = |key: &str| -> Vec<String> {
+        value[key]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            })
             .unwrap_or_default()
     };
-
-    let mut info = ClassInfo {
-        name: String::new(),
-        super_name: String::new(),
-        major,
-        minor,
-        interfaces: Vec::new(),
-        class_refs: Vec::new(),
-        method_refs: Vec::new(),
-        field_refs: Vec::new(),
-        strings: Vec::new(),
-    };
-    reader.u2()?; // access_flags
-    let this_index = reader.u2()?;
-    let super_index = reader.u2()?;
-    info.name = {
-        let name = class_name(this_index);
-        if name.is_empty() {
-            "unknown/Unknown".to_owned()
-        } else {
-            name
-        }
-    };
-    info.super_name = class_name(super_index);
-    let interfaces_count = reader.u2()?;
-    for _ in 0..interfaces_count.min(256) {
-        info.interfaces.push(class_name(reader.u2()?));
-    }
-
-    let mut referenced: BTreeSet<String> = BTreeSet::new();
-    for name_index in classes.values() {
-        let name = utf8_value(*name_index);
-        if !name.is_empty() {
-            referenced.insert(name);
-        }
-    }
-    referenced.remove(&info.name);
-    info.class_refs = referenced.into_iter().collect();
-
-    let mut method_refs: BTreeSet<String> = BTreeSet::new();
-    let mut field_refs: BTreeSet<String> = BTreeSet::new();
-    for (class_index, nat_index, is_field) in member_refs {
-        let owner = class_name(class_index);
-        let name = match name_and_type.get(&nat_index) {
-            Some((name_index, _)) => utf8_value(*name_index),
-            None => String::new(),
-        };
-        if owner.is_empty() || name.is_empty() {
-            continue;
-        }
-        let target = format!("{owner}.{name}");
-        if is_field == 1 {
-            field_refs.insert(target);
-        } else {
-            method_refs.insert(target);
-        }
-    }
-    info.method_refs = method_refs
-        .into_iter()
-        .take(AUDIT_MAX_REFS_PER_CLASS)
-        .collect();
-    info.field_refs = field_refs
-        .into_iter()
-        .take(AUDIT_MAX_REFS_PER_CLASS)
-        .collect();
-
-    let mut strings: BTreeSet<String> = BTreeSet::new();
-    for reference in string_refs {
-        let value = utf8_value(reference);
-        if !value.is_empty() {
-            strings.insert(value.chars().take(AUDIT_MAX_STRING_CONSTANT).collect());
-        }
-        if strings.len() >= AUDIT_MAX_STRINGS_PER_CLASS {
-            break;
-        }
-    }
-    info.strings = strings.into_iter().collect();
-    Ok(info)
+    Ok(ClassInfo {
+        name: value["name"].as_str().unwrap_or_default().to_owned(),
+        super_name: value["super_name"].as_str().unwrap_or_default().to_owned(),
+        major: value["major"].as_u64().unwrap_or(0) as u16,
+        minor: value["minor"].as_u64().unwrap_or(0) as u16,
+        interfaces: strings("interfaces"),
+        class_refs: strings("class_refs"),
+        method_refs: strings("method_refs"),
+        field_refs: strings("field_refs"),
+        strings: strings("strings"),
+    })
 }
 
 /// псевдоисходник .jasm из фактов constant-pool: по строке на факт,

@@ -47,6 +47,7 @@ const emit = defineEmits<{
   (event: 'changed'): void
   (event: 'groups-changed', groups: string[]): void
   (event: 'autotune'): void
+  (event: 'benchmark'): void
 }>()
 
 const tabs: Array<{ id: WorkspaceTab; label: string; icon: string }> = [
@@ -107,7 +108,6 @@ const tab = ref<WorkspaceTab>(props.focusTab || (props.settingsOnly ? 'settings'
 const instance = computed(() => props.instance)
 const workspaceRoot = ref<HTMLElement | null>(null)
 const details = ref<InstanceDetails>()
-const workspacePathLabel = computed(() => details.value?.instance.path.split(/[\\/]/).filter(Boolean).pop() || '')
 const loading = ref(false)
 const detailsError = ref('')
 const saving = ref(false)
@@ -273,7 +273,6 @@ const activeResourceProjectType = computed<Exclude<ProjectType, 'plugin' | 'modp
 })
 const canCheckResourceUpdates = computed(() => Boolean(activeResourceProjectType.value))
 
-// закрепления миров, модов, паков и серверов
 const pins = ref<InstancePin[]>([])
 
 function isPinned(kind: InstancePin['kind'], value: string): boolean {
@@ -328,6 +327,7 @@ const sortedWorlds = computed(() => sortedByPins(details.value?.worlds || [], 'w
 const worldMap = ref<InstanceWorld | null>(null)
 const upgradeDialogOpen = ref(false)
 const hasModsForProgress = computed(() => (details.value?.assets?.mods?.length || 0) > 0)
+const modsCount = computed(() => (details.value?.assets?.mods?.length || 0))
 function openWorldMap(world: InstanceWorld) {
   worldMap.value = world
 }
@@ -336,7 +336,6 @@ function worldFolderOf(world: InstanceWorld) {
 }
 const sortedServers = computed(() => sortedByPins(details.value?.servers || [], 'server', (server) => server.address))
 
-// переменные окружения и запуск
 const envRows = ref<Array<{ name: string; value: string }>>([])
 const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/
 const wrapperOptions: SelectOption[] = [
@@ -383,7 +382,6 @@ function envRowChanged(): void {
   rebuildEnvVariables()
 }
 
-// безопасное обновление
 const safeUpdateSessions = ref<SafeUpdateSession[]>([])
 const safeUpdating = ref(false)
 const safeRollbackBusy = ref('')
@@ -862,7 +860,6 @@ function chooseProfileAsset(kind: 'icon' | 'banner') {
   })
 }
 
-// ярлыки экземпляра
 const shortcutBusy = ref(false)
 const shortcutStatus = ref<{ supported: boolean; platform: string; desktop: { exists: boolean; path: string }; menu: { exists: boolean; path: string } } | null>(null)
 
@@ -1074,14 +1071,22 @@ async function pollLiveLog() {
   }
 }
 
+function scheduleLiveLogPoll(delay: number) {
+  if (liveLogTimer) window.clearTimeout(liveLogTimer)
+  liveLogTimer = window.setTimeout(() => {
+    if (document.hidden || !props.instance) {
+      if (props.instance) scheduleLiveLogPoll(delay)
+      return
+    }
+    void pollLiveLog()
+  }, delay)
+}
+
 function restartLiveLogPolling() {
-  if (liveLogTimer) window.clearInterval(liveLogTimer)
+  if (liveLogTimer) window.clearTimeout(liveLogTimer)
   liveLogTimer = undefined
   if (!props.instance) return
   void pollLiveLog()
-  liveLogTimer = window.setInterval(() => {
-    if (!document.hidden) void pollLiveLog()
-  }, 1000)
 }
 
 async function save() {
@@ -1113,7 +1118,6 @@ async function save() {
   }
 }
 
-// баннер сбоя
 const lastCrash = ref<CrashReport>()
 watch(() => props.initialCrash, (value) => {
   if (value) lastCrash.value = value
@@ -1131,7 +1135,6 @@ async function removeSuspectedMod(file: string) {
   }
 }
 
-// резервные копии миров
 const backups = ref<WorldBackup[]>([])
 const backupsLoading = ref(false)
 const backupBusy = ref(false)
@@ -1217,7 +1220,6 @@ async function deleteBackup(backup: WorldBackup) {
   }
 }
 
-// дерево зависимостей модов
 const depGraph = ref<ModDependencyGraph>()
 const depGraphOpen = ref(false)
 const depGraphLoading = ref(false)
@@ -1387,7 +1389,6 @@ async function toggleMod(asset: InstanceAsset) {
   }
 }
 
-// правый клик по ресурсу: проводник, путь, вкл/выкл, проверка, удаление
 function assetMenu(asset: InstanceAsset, event: MouseEvent) {
   const parent = asset.path.replace(/[\\/][^\\/]+$/, '')
   const items: ContextMenuItem[] = [
@@ -1420,7 +1421,6 @@ function assetMenu(asset: InstanceAsset, event: MouseEvent) {
   openContextMenu(event, items, asset.display_name || asset.name)
 }
 
-// правый клик по миру: папка мира и запуск
 function worldMenu(world: InstanceWorld, event: MouseEvent) {
   openContextMenu(event, [
     { id: 'play', label: 'Играть в этот мир', icon: 'play', action: () => launchWorld(world.id) },
@@ -1432,7 +1432,6 @@ function worldMenu(world: InstanceWorld, event: MouseEvent) {
   ], world.name)
 }
 
-// операции над миром: переименование, копия, удаление
 function worldActionBlocked(): boolean {
   if (running.value) {
     emit('toast', 'Остановите игру перед операциями с мирами')
@@ -1479,7 +1478,6 @@ async function deleteWorld(world: InstanceWorld) {
   }
 }
 
-// выделение модов и массовые действия
 const selectedModPaths = ref(new Set<string>())
 const modBulkBusy = ref(false)
 const installedModPaths = computed(() => (tab.value === 'mods' ? activeAssets.value.map((asset) => asset.path) : []))
@@ -2409,7 +2407,7 @@ onBeforeUnmount(() => {
   stopBackendEvents?.()
   document.removeEventListener('visibilitychange', handleWorkspaceVisibility)
   window.removeEventListener('resize', syncTabIndicator)
-  if (liveLogTimer) window.clearInterval(liveLogTimer)
+  if (liveLogTimer) window.clearTimeout(liveLogTimer)
   if (workspaceRefreshTimer) window.clearInterval(workspaceRefreshTimer)
   if (profileIconPreview.value.startsWith('blob:')) URL.revokeObjectURL(profileIconPreview.value)
   if (profileBannerPreview.value.startsWith('blob:')) URL.revokeObjectURL(profileBannerPreview.value)
@@ -2437,19 +2435,23 @@ defineExpose({ openConsoleIfOverview, openSettings, stop, ensureLoaded, launch }
         <img v-if="profileIconPreview" :src="profileIconPreview" alt="" />
         <Icon v-else name="instances" :size="18" />
       </span>
-      <LoaderBadge :loader="instance.loader" size="sm" />
-      <p class="ws-bar-meta">
-        <span>{{ instance.minecraft_version || instance.version_id || 'Версия не установлена' }}</span>
-        <span>{{ instance.game_edition === 'bedrock' ? 'Bedrock' : 'Java' }}</span>
-        <span v-if="details">{{ formatPlayedTime(details.instance.played_seconds) }} в игре</span>
-      </p>
-      <span v-if="workspacePathLabel" class="ws-bar-path" :title="details?.instance.path">{{ workspacePathLabel }}</span>
+      <div class="ws-bar-head">
+        <h2 class="ws-bar-title">{{ instance.display_name || instance.name }}</h2>
+        <p class="ws-bar-meta">
+          <LoaderBadge :loader="instance.loader" size="sm" />
+          <span>{{ instance.minecraft_version || instance.version_id || 'Версия не установлена' }}</span>
+          <span>{{ instance.game_edition === 'bedrock' ? 'Bedrock' : 'Java' }}</span>
+          <span v-if="modsCount > 0">модов: {{ modsCount }}</span>
+          <span v-if="details">{{ formatPlayedTime(details.instance.played_seconds) }} в игре</span>
+        </p>
+      </div>
       <div class="ws-bar-actions">
 
         <button v-if="running" class="button workspace-launch-button" type="button" @click="stop"><Icon name="stop" :size="16" />Остановить</button>
         <button v-else class="button workspace-launch-button" type="button" :disabled="loading" @click="launch()"><Icon name="play" :size="16" />{{ loading ? 'Запускаю…' : 'Запустить игру' }}</button>
         <div class="ws-bar-tools">
           <button v-if="instance.game_edition !== 'bedrock' && instance.kind !== 'server'" class="workspace-tool" type="button" :disabled="running" v-tooltip="'Память, Java, JVM и запуск — одной кнопкой по анализу сборки'" aria-label="Автонастройка" @click="emit('autotune')"><Icon name="sparkle" :size="15" /></button>
+          <button v-if="instance.game_edition !== 'bedrock' && instance.kind !== 'server'" class="workspace-tool" type="button" :disabled="running" v-tooltip="'Скорость процессора, памяти и растеризации за пару секунд'" aria-label="Бенчмарк" @click="emit('benchmark')"><Icon name="speed" :size="15" /></button>
           <button class="workspace-tool" type="button" :disabled="diagnoseBusy || running" v-tooltip="diagnoseBusy ? 'Проверяю…' : 'Проверить и починить'" aria-label="Проверить и починить" @click="diagnoseInstance()"><Icon name="shield" :size="15" /></button>
           <button class="workspace-tool" type="button" :disabled="repairBusy || running" v-tooltip="repairBusy ? 'Восстанавливаю…' : 'Восстановить версию'" aria-label="Восстановить версию" @click="repairVersion"><Icon name="refresh" :size="15" /></button>
           <button class="workspace-tool" type="button" v-tooltip="'Снапшоты'" aria-label="Снапшоты" @click="selectTab('snapshots')"><Icon name="archive" :size="15" /></button>

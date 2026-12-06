@@ -1,4 +1,3 @@
-use regex::Regex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
@@ -6,7 +5,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Stdio};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -57,6 +56,74 @@ static PROCESSES: LazyLock<Mutex<HashMap<String, ServerProcess>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static LAUNCH_ERRORS: LazyLock<Mutex<HashMap<String, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+extern "C" {
+    fn niv_server_call(request: *const u8, len: usize) -> *mut u8;
+    fn niv_server_free(ptr: *mut u8);
+}
+
+fn niv_server_heap_string(ptr: *const u8, len: usize) -> String {
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn niv_server_request(command: &str, args: Value) -> Result<Value, String> {
+    let mut request = Map::new();
+    request.insert("cmd".to_owned(), Value::String(command.to_owned()));
+    if let Value::Object(fields) = args {
+        for (key, value) in fields {
+            request.insert(key, value);
+        }
+    }
+    let text = Value::Object(request).to_string();
+    let out = unsafe { niv_server_call(text.as_ptr(), text.len()) };
+    if out.is_null() {
+        return Err("server_core: не хватило памяти".to_owned());
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *out.add(len) != 0 {
+            len += 1;
+        }
+    }
+    let response = niv_server_heap_string(out, len);
+    unsafe { niv_server_free(out) };
+    let parsed: Value = serde_json::from_str(&response).map_err(|error| error.to_string())?;
+    if parsed.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        Ok(parsed.get("v").cloned().unwrap_or(Value::Null))
+    } else {
+        Err(parsed
+            .get("e")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned())
+    }
+}
+
+fn niv_server_string(command: &str, args: Value) -> Result<String, String> {
+    niv_server_request(command, args)?
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "server_core: некорректный ответ".to_owned())
+}
+
+fn niv_server_strings(command: &str, args: Value, key: &str) -> Result<Vec<String>, String> {
+    let out = niv_server_request(command, args)?;
+    let owned: Vec<Value> = if let Some(items) = out.as_array() {
+        items.clone()
+    } else if let Some(items) = out.get(key).and_then(Value::as_array) {
+        items.clone()
+    } else {
+        Vec::new()
+    };
+    let mut result = Vec::new();
+    for item in owned {
+        if let Some(text) = item.as_str() {
+            result.push(text.to_owned());
+        }
+    }
+    Ok(result)
+}
 
 fn lock_map<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -217,14 +284,7 @@ pub fn server_restart(request: &Value) -> Result<Value, String> {
 }
 
 fn validate_server_command(command: &str) -> Result<String, String> {
-    let command = command.trim();
-    if command.is_empty() || command.chars().count() > 2000 {
-        return Err("Команда сервера пуста или слишком длинная".to_owned());
-    }
-    if command.chars().any(char::is_control) {
-        return Err("Команда сервера не должна содержать управляющие символы".to_owned());
-    }
-    Ok(command.to_owned())
+    niv_server_string("validate_server_command", json!({ "command": command }))
 }
 
 pub fn server_command(request: &Value) -> Result<Value, String> {
@@ -805,23 +865,25 @@ fn push_log(entry: &mut ServerProcess, raw: &str) {
 }
 
 fn parse_server_line(entry: &mut ServerProcess, line: &str) {
-    static PLAYERS: OnceLock<Regex> = OnceLock::new();
-    static TPS: OnceLock<Regex> = OnceLock::new();
-    let players = PLAYERS
-        .get_or_init(|| Regex::new(r"There are (\d+) of a max of (\d+) players online").unwrap());
-    if let Some(captures) = players.captures(line) {
-        if let Some(value) = captures.get(1).and_then(|m| m.as_str().parse::<i64>().ok()) {
-            entry.players = value;
-        }
-        if let Some(value) = captures.get(2).and_then(|m| m.as_str().parse::<i64>().ok()) {
-            entry.max_players = value;
-        }
+    let Ok(out) = niv_server_request(
+        "parse_server_line",
+        json!({
+            "players": entry.players,
+            "max_players": entry.max_players,
+            "tps": entry.tps,
+            "line": line,
+        }),
+    ) else {
+        return;
+    };
+    if let Some(value) = out.get("players").and_then(Value::as_i64) {
+        entry.players = value;
     }
-    let tps = TPS.get_or_init(|| Regex::new(r"(?:TPS|tps)[:= ]+([0-9]+(?:\.[0-9]+)?)").unwrap());
-    if let Some(captures) = tps.captures(line) {
-        if let Some(value) = captures.get(1).and_then(|m| m.as_str().parse::<f64>().ok()) {
-            entry.tps = value;
-        }
+    if let Some(value) = out.get("max_players").and_then(Value::as_i64) {
+        entry.max_players = value;
+    }
+    if let Some(value) = out.get("tps").and_then(Value::as_f64) {
+        entry.tps = value;
     }
 }
 
@@ -1143,40 +1205,51 @@ fn compute_metrics(
     storage_bytes: u64,
     now: f64,
 ) -> Value {
-    let mut cpu_percent = 0.0;
-    let mut ram_bytes = 0u64;
-    let mut alive = false;
-    if let Some((cpu_seconds, ram)) = sample {
-        alive = true;
-        ram_bytes = ram;
-        if let Some(previous) = cache.previous_cpu_seconds {
-            let elapsed = (now - cache.previous_sample_at).max(0.05);
-            cpu_percent = ((cpu_seconds - previous) / elapsed * 100.0).clamp(0.0, 999.0);
-        }
-        cache.previous_cpu_seconds = Some(cpu_seconds);
-        cache.previous_sample_at = now;
-    }
-    cache.peak_ram_bytes = cache.peak_ram_bytes.max(ram_bytes);
-    cache.peak_cpu_percent = cache.peak_cpu_percent.max(cpu_percent);
-    let uptime_seconds = if started_at > 0.0 {
-        (now - started_at).max(0.0) as i64
-    } else {
-        0
+    let out = niv_server_request(
+        "compute_metrics",
+        json!({
+            "pid": pid,
+            "started_at": started_at,
+            "running": running,
+            "players": players,
+            "max_players": max_players,
+            "tps": tps,
+            "cpu_seconds": sample.as_ref().map(|item| item.0),
+            "ram_bytes": sample.as_ref().map(|item| item.1),
+            "storage_bytes": storage_bytes,
+            "now": now,
+            "cache": {
+                "previous_cpu_seconds": cache.previous_cpu_seconds,
+                "previous_sample_at": cache.previous_sample_at,
+                "peak_ram_bytes": cache.peak_ram_bytes,
+                "peak_cpu_percent": cache.peak_cpu_percent,
+            },
+        }),
+    );
+    let Ok(out) = out else {
+        return json!({
+            "timestamp": now, "pid": 0, "running": false, "uptime_seconds": 0,
+            "peak_ram_bytes": cache.peak_ram_bytes, "peak_cpu_percent": 0.0,
+            "ram_bytes": 0, "cpu_percent": 0.0, "storage_bytes": storage_bytes,
+            "players": players.max(0), "max_players": max_players.max(0), "tps": 0.0,
+        });
     };
-    json!({
-        "timestamp": now,
-        "pid": if alive { pid } else { 0 },
-        "running": running && alive,
-        "uptime_seconds": uptime_seconds,
-        "peak_ram_bytes": cache.peak_ram_bytes,
-        "peak_cpu_percent": (cache.peak_cpu_percent * 100.0).round() / 100.0,
-        "ram_bytes": ram_bytes,
-        "cpu_percent": (cpu_percent * 100.0).round() / 100.0,
-        "storage_bytes": storage_bytes,
-        "players": players.max(0),
-        "max_players": max_players.max(0),
-        "tps": (tps.max(0.0) * 100.0).round() / 100.0,
-    })
+    if let Some(updated) = out.get("cache") {
+        cache.previous_cpu_seconds = updated.get("previous_cpu_seconds").and_then(Value::as_f64);
+        cache.previous_sample_at = updated
+            .get("previous_sample_at")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        cache.peak_ram_bytes = updated
+            .get("peak_ram_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        cache.peak_cpu_percent = updated
+            .get("peak_cpu_percent")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+    }
+    out.get("metrics").cloned().unwrap_or_else(|| json!({}))
 }
 
 fn maybe_scheduled_restart(key: &str, launch_id: &str, schedule: Value) {
@@ -1333,14 +1406,10 @@ fn today_epoch_at(hour: i64, minute: i64) -> Option<f64> {
 }
 
 fn parse_schedule_time(value: &str) -> Option<(i64, i64)> {
-    let (hours, minutes) = value.split_once(':')?;
-    if hours.is_empty() || hours.len() > 2 || !hours.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    if minutes.len() != 2 || !minutes.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    Some((hours.parse().ok()?, minutes.parse().ok()?))
+    let out = niv_server_request("parse_schedule_time", json!({ "value": value })).ok()?;
+    let hours = out.get("hours")?.as_i64()?;
+    let minutes = out.get("minutes")?.as_i64()?;
+    Some((hours, minutes))
 }
 
 pub(crate) fn server_config(
@@ -1620,96 +1689,30 @@ pub(crate) fn normalize_server_config_with_limit(
 }
 
 fn normalize_restart_schedule(value: Option<&Value>) -> Value {
-    let raw = value.filter(|value| value.is_object());
-    let field = |key: &str, fallback: &str| {
-        raw.and_then(|raw| raw.get(key))
-            .map(|inner| py_str(Some(inner), fallback))
-            .unwrap_or_else(|| fallback.to_owned())
-    };
-    let mut time_value = field("time", "04:00").trim().to_owned();
-    static TIME: OnceLock<Regex> = OnceLock::new();
-    let time_regex = TIME.get_or_init(|| Regex::new(r"^([01]?\d|2[0-3]):[0-5]\d\z").unwrap());
-    if !time_regex.is_match(&time_value) {
-        time_value = "04:00".to_owned();
-    }
-    let warn_minutes = raw
-        .and_then(|raw| raw.get("warn_minutes"))
-        .and_then(|inner| match inner {
-            Value::Number(number) => number.as_i64(),
-            Value::String(text) => text.trim().parse::<i64>().ok(),
-            Value::Bool(flag) => Some(if *flag { 1 } else { 0 }),
-            _ => None,
-        })
-        .unwrap_or(1)
-        .clamp(0, 30);
-    let last_run = take_chars(&field("last_run", ""), 10);
-    static DATE: OnceLock<Regex> = OnceLock::new();
-    let date_regex = DATE.get_or_init(|| Regex::new(r"^\d{4}-\d{2}-\d{2}\z").unwrap());
-    let last_run = if date_regex.is_match(&last_run) {
-        last_run
-    } else {
-        String::new()
-    };
-    json!({
-        "enabled": raw.and_then(|raw| raw.get("enabled")).and_then(Value::as_bool).unwrap_or(false),
-        "time": time_value,
-        "warn_minutes": warn_minutes,
-        "last_run": last_run,
-    })
+    niv_server_request("normalize_restart_schedule", json!({ "value": value })).unwrap_or_else(
+        |_| json!({ "enabled": false, "time": "04:00", "warn_minutes": 1, "last_run": "" }),
+    )
 }
 
 pub(crate) fn server_java_requirement(version: &str) -> (i64, &'static str) {
-    let value = version.trim();
-    let parts: Vec<&str> = value.split('.').collect();
-    if parts.len() != 2 && parts.len() != 3 {
-        return (0, "");
-    }
-    if parts[0] != "1" {
-        return (0, "");
-    }
-    let Ok(minor) = parts[1].parse::<i64>() else {
+    let Ok(out) = niv_server_request("server_java_requirement", json!({ "version": version }))
+    else {
         return (0, "");
     };
-    let patch = if parts.len() == 3 {
-        match parts[2].parse::<i64>() {
-            Ok(value) => value,
-            Err(_) => return (0, ""),
-        }
-    } else {
-        0
+    let required = out.get("required").and_then(Value::as_i64).unwrap_or(0);
+    let component = match out.get("component").and_then(Value::as_str).unwrap_or("") {
+        "java-runtime-delta" => "java-runtime-delta",
+        "java-runtime-gamma" => "java-runtime-gamma",
+        "java-runtime-alpha" => "java-runtime-alpha",
+        "jre-legacy" => "jre-legacy",
+        _ => "",
     };
-    if minor > 20 || (minor == 20 && patch >= 5) {
-        return (21, "java-runtime-delta");
-    }
-    if minor >= 18 {
-        return (17, "java-runtime-gamma");
-    }
-    if minor == 17 {
-        return (16, "java-runtime-alpha");
-    }
-    (8, "jre-legacy")
+    (required, component)
 }
 
 pub(crate) fn initial_server_heap(memory: &str) -> String {
-    let bytes = memory.as_bytes();
-    if bytes.len() < 2 {
-        return memory.to_owned();
-    }
-    let (digits, unit) = bytes.split_at(bytes.len() - 1);
-    let factor: u128 = match unit[0] {
-        b'k' | b'K' => 1024,
-        b'm' | b'M' => 1024 * 1024,
-        b'g' | b'G' => 1024 * 1024 * 1024,
-        _ => return memory.to_owned(),
-    };
-    let Ok(amount) = std::str::from_utf8(digits).unwrap_or("").parse::<u128>() else {
-        return memory.to_owned();
-    };
-    if amount.saturating_mul(factor) >= 512u128 * 1024 * 1024 {
-        "512M".to_owned()
-    } else {
-        memory.to_owned()
-    }
+    niv_server_string("initial_server_heap", json!({ "memory": memory }))
+        .unwrap_or_else(|_| memory.to_owned())
 }
 
 fn which_java() -> Option<PathBuf> {
@@ -1802,68 +1805,11 @@ fn write_private_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
 }
 
 pub(crate) fn server_properties_with_port(content: &str, port: i64, public_bind: bool) -> String {
-    static PORT_LINE: OnceLock<Regex> = OnceLock::new();
-    let port_line = PORT_LINE
-        .get_or_init(|| Regex::new(r"^([ \t]*server-port[ \t]*(?:=|:|[ \t]+)[ \t]*).*$").unwrap());
-    let newline = if content.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let mut updated: Vec<String> = Vec::new();
-    let mut found = false;
-    for line in split_keepends(content) {
-        let body = line.trim_end_matches(['\r', '\n']);
-        let ending = &line[body.len()..];
-        match port_line.captures(body) {
-            Some(captures) => {
-                updated.push(format!("{}{port}{ending}", &captures[1]));
-                found = true;
-            }
-            None => updated.push(line.to_owned()),
-        }
-    }
-    if !found {
-        if let Some(last) = updated.last_mut() {
-            if !last.ends_with('\n') && !last.ends_with('\r') {
-                last.push_str(newline);
-            }
-        }
-        updated.push(format!("server-port={port}{newline}"));
-    }
-    let mut result = updated.concat();
-    if public_bind {
-        // для публичного подключения очищаем только `server-ip`
-        static IP_LINE: OnceLock<Regex> = OnceLock::new();
-        let ip_line = IP_LINE.get_or_init(|| {
-            Regex::new(r"(?m)^[ \t]*server-ip[ \t]*(?:=|:|[ \t]+)[^\r\n]*").unwrap()
-        });
-        let matched = ip_line.find_iter(&result).count();
-        result = ip_line.replace_all(&result, "server-ip=").to_string();
-        if matched == 0 {
-            if !result.is_empty() && !result.ends_with('\n') && !result.ends_with('\r') {
-                result.push_str(newline);
-            }
-            result.push_str("server-ip=");
-            result.push_str(newline);
-        }
-    }
-    result
-}
-
-fn split_keepends(text: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    for (index, character) in text.char_indices() {
-        if character == '\n' {
-            parts.push(&text[start..=index]);
-            start = index + 1;
-        }
-    }
-    if start < text.len() {
-        parts.push(&text[start..]);
-    }
-    parts
+    niv_server_string(
+        "server_properties_with_port",
+        json!({ "content": content, "port": port, "public_bind": public_bind }),
+    )
+    .unwrap_or_else(|_| content.to_owned())
 }
 
 fn saved_console(root: &Path) -> Value {
@@ -1915,21 +1861,8 @@ fn save_console(root: &Path, lines: &[String], error: &str) -> Result<(), String
 }
 
 fn select_console_lines(lines: &[String]) -> Vec<String> {
-    // ограничиваем сохранённую консоль 800 строками и 256 КиБ
-    let mut selected: Vec<String> = Vec::new();
-    let mut remaining: i64 = 256 * 1024;
-    let skip = lines.len().saturating_sub(800);
-    for line in lines.iter().skip(skip).rev() {
-        let text = tail_chars(line, 2048);
-        let size = text.len() as i64 + 16;
-        if size > remaining {
-            break;
-        }
-        remaining -= size;
-        selected.push(text);
-    }
-    selected.reverse();
-    selected
+    niv_server_strings("select_console_lines", json!({ "lines": lines }), "lines")
+        .unwrap_or_default()
 }
 
 pub(crate) fn server_is_running(root: &Path) -> bool {
@@ -2180,148 +2113,78 @@ fn setting_bool(settings: &Value, key: &str) -> bool {
 }
 
 fn log_response(entries: &[(u64, String)], since: i64, cursor: i64, running: bool) -> Value {
-    if since != 0 && !entries.is_empty() && entries[0].0 as i64 - 1 <= since && since <= cursor {
-        let lines: Vec<&String> = entries
-            .iter()
-            .filter(|(sequence, _)| (*sequence as i64) > since)
-            .map(|(_, line)| line)
-            .collect();
-        return json!({ "lines": lines, "running": running, "cursor": cursor, "reset": false });
-    }
-    let lines: Vec<&String> = entries.iter().map(|(_, line)| line).collect();
-    json!({ "lines": lines, "running": running, "cursor": cursor, "reset": since != 0 })
+    let payload: Vec<Value> = entries
+        .iter()
+        .map(|(sequence, line)| json!([sequence, line]))
+        .collect();
+    niv_server_request(
+        "log_response",
+        json!({ "entries": payload, "since": since, "cursor": cursor, "running": running }),
+    )
+    .unwrap_or_else(|_| {
+        json!({
+            "lines": entries.iter().map(|(_, line)| line).collect::<Vec<_>>(),
+            "running": running,
+            "cursor": cursor,
+            "reset": since != 0,
+        })
+    })
 }
 
-const MAX_CORE_VERSIONS: usize = 200;
-
 fn minecraft_version_key(version: &str) -> Option<Vec<u32>> {
-    let mut parts = Vec::new();
-    for part in version.split('.') {
-        let value: u32 = part.parse().ok()?;
-        parts.push(value);
+    let out = niv_server_request("minecraft_version_key", json!({ "version": version })).ok()?;
+    let mut result = Vec::new();
+    for item in out.as_array()? {
+        result.push(item.as_u64()? as u32);
     }
-    if parts.is_empty() || parts.len() > 3 {
-        return None;
-    }
-    Some(parts)
+    Some(result)
 }
 
 fn unique_core_versions(values: &[String]) -> Vec<String> {
-    let mut seen = std::collections::HashSet::new();
-    let mut result: Vec<String> = Vec::new();
-    for value in values {
-        let version = value.trim();
-        if version.is_empty() || !seen.insert(version.to_owned()) {
-            continue;
-        }
-        if minecraft_version_key(version).is_some() {
-            result.push(version.to_owned());
-        }
-    }
-    result.sort_by(|left, right| {
-        let left_key = minecraft_version_key(left).unwrap_or_default();
-        let right_key = minecraft_version_key(right).unwrap_or_default();
-        right_key.cmp(&left_key)
-    });
-    result.truncate(MAX_CORE_VERSIONS);
-    result
+    niv_server_strings(
+        "unique_core_versions",
+        json!({ "values": values }),
+        "versions",
+    )
+    .unwrap_or_default()
 }
 
 fn versions_from_payload(value: &Value) -> Vec<String> {
-    let mut raw: Vec<String> = Vec::new();
-    if let Some(versions) = value.get("versions") {
-        match versions {
-            Value::Array(items) => {
-                for item in items {
-                    if let Some(text) = item.as_str() {
-                        raw.push(text.to_owned());
-                    }
-                }
-            }
-            Value::Object(groups) => {
-                for group in groups.values() {
-                    if let Some(items) = group.as_array() {
-                        for item in items {
-                            if let Some(text) = item.as_str() {
-                                raw.push(text.to_owned());
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    raw
+    niv_server_strings(
+        "versions_from_payload",
+        json!({ "payload": value }),
+        "versions",
+    )
+    .unwrap_or_default()
 }
 
 fn github_branch_versions(value: &Value, prefix: &str) -> Vec<String> {
-    let mut raw: Vec<String> = Vec::new();
-    let Some(branches) = value.as_array() else {
-        return raw;
-    };
-    let pattern = format!(r"^{}(\d+(?:\.\d+){{1,2}})$", regex::escape(prefix));
-    let Ok(re) = Regex::new(&pattern) else {
-        return raw;
-    };
-    for branch in branches {
-        let Some(name) = branch.get("name").and_then(Value::as_str) else {
-            continue;
-        };
-        if let Some(captures) = re.captures(name) {
-            raw.push(
-                captures
-                    .get(1)
-                    .map(|value| value.as_str().to_owned())
-                    .unwrap_or_default(),
-            );
-        }
-    }
-    raw
+    niv_server_strings(
+        "github_branch_versions",
+        json!({ "payload": value, "prefix": prefix }),
+        "versions",
+    )
+    .unwrap_or_default()
 }
 
 fn patina_release_versions(value: &Value) -> Vec<String> {
-    let mut raw: Vec<String> = Vec::new();
-    let Ok(re) = Regex::new(r"\b\d+\.\d+(?:\.\d+)?\b") else {
-        return raw;
-    };
-    let Some(releases) = value.as_array() else {
-        return raw;
-    };
-    for release in releases {
-        let tag = release
-            .get("tag_name")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let name = release.get("name").and_then(Value::as_str).unwrap_or("");
-        let text = format!("{tag} {name}");
-        for capture in re.captures_iter(&text) {
-            raw.push(
-                capture
-                    .get(0)
-                    .map(|value| value.as_str().to_owned())
-                    .unwrap_or_default(),
-            );
-        }
-    }
-    raw
+    niv_server_strings(
+        "patina_release_versions",
+        json!({ "payload": value }),
+        "versions",
+    )
+    .unwrap_or_default()
 }
 
 fn mojang_release_versions(
     http: &std::sync::Arc<super::net::HttpClient>,
 ) -> Result<Vec<String>, String> {
     let value = http.get_json(super::constants::VERSION_MANIFEST_URL, None)?;
-    let mut raw: Vec<String> = Vec::new();
-    if let Some(versions) = value.get("versions").and_then(Value::as_array) {
-        for item in versions {
-            if item.get("type").and_then(Value::as_str) == Some("release") {
-                if let Some(id) = item.get("id").and_then(Value::as_str) {
-                    raw.push(id.to_owned());
-                }
-            }
-        }
-    }
-    Ok(unique_core_versions(&raw))
+    niv_server_strings(
+        "mojang_release_versions",
+        json!({ "payload": value }),
+        "versions",
+    )
 }
 
 fn core_versions(
@@ -2345,17 +2208,11 @@ fn core_versions(
         "fabric" => {
             // Fabric meta отдаёт список игровых версий с флагом стабильности
             let value = http.get_json("https://meta.fabricmc.net/v2/versions/game", None)?;
-            let mut versions: Vec<String> = Vec::new();
-            if let Some(rows) = value.as_array() {
-                for row in rows {
-                    if !row.get("stable").and_then(Value::as_bool).unwrap_or(false) {
-                        continue;
-                    }
-                    if let Some(text) = row.get("version").and_then(Value::as_str) {
-                        versions.push(text.to_owned());
-                    }
-                }
-            }
+            let versions = niv_server_strings(
+                "fabric_meta_versions",
+                json!({ "payload": value }),
+                "versions",
+            )?;
             Ok(unique_core_versions(&versions))
         }
         "forge" => Ok(forge_game_versions(http)?),
@@ -2426,22 +2283,7 @@ pub fn server_core_versions(request: &Value) -> Result<Value, String> {
 }
 
 fn safe_server_name(value: &str) -> Result<String, String> {
-    let mut cleaned = String::with_capacity(value.len());
-    let mut previous_invalid = false;
-    for character in value.trim().chars() {
-        if character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-') {
-            cleaned.push(character);
-            previous_invalid = false;
-        } else if !previous_invalid {
-            cleaned.push('-');
-            previous_invalid = true;
-        }
-    }
-    let cleaned = cleaned.trim_matches(|c| c == '.' || c == '-');
-    if cleaned.is_empty() {
-        return Err("Имя сервера не может быть пустым".to_owned());
-    }
-    Ok(cleaned.chars().take(64).collect())
+    niv_server_string("safe_server_name", json!({ "value": value }))
 }
 
 fn create_server_instance(
@@ -2598,43 +2440,8 @@ fn write_server_core(
     result
 }
 
-const SERVER_SOURCE_HOSTS: &[&str] = &[
-    "api.github.com",
-    "api.leafmc.one",
-    "api.papermc.io",
-    "api.purpurmc.org",
-    "ci.pufferfish.host",
-    "fill-data.papermc.io",
-    "fill.papermc.io",
-    "github.com",
-    "hub.spigotmc.org",
-    "maven.minecraftforge.net",
-    "meta.fabricmc.net",
-    "objects.githubusercontent.com",
-    "piston-meta.mojang.com",
-    "raw.githubusercontent.com",
-];
-
 fn validate_server_source_url(url: &str) -> Result<(), String> {
-    let parsed =
-        url::Url::parse(url).map_err(|_| "Некорректный адрес источника ядра".to_owned())?;
-    let host = parsed
-        .host_str()
-        .unwrap_or_default()
-        .to_lowercase()
-        .trim_end_matches('.')
-        .to_owned();
-    if !SERVER_SOURCE_HOSTS.contains(&host.as_str()) {
-        return Err(format!(
-            "Источник ядра не входит в официальный allowlist: {}",
-            if host.is_empty() {
-                "неизвестный хост".to_owned()
-            } else {
-                host.clone()
-            }
-        ));
-    }
-    Ok(())
+    niv_server_request("validate_server_source_url", json!({ "url": url })).map(|_| ())
 }
 
 fn optional_i64_field(value: &Value, key: &str) -> Option<i64> {
@@ -2811,20 +2618,12 @@ fn build_spigot_with_buildtools(
 
 /// первая стабильная версия из ответа Fabric meta
 fn fabric_stable_version(value: &Value) -> Option<String> {
-    let rows = value.as_array()?;
-    for row in rows {
-        if row.get("stable").and_then(Value::as_bool).unwrap_or(false) {
-            if let Some(text) = row.get("version").and_then(Value::as_str) {
-                return Some(text.to_owned());
-            }
-        }
-    }
-    rows.first()
-        .and_then(|row| row.get("version"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+    niv_server_request("fabric_stable_version", json!({ "payload": value }))
+        .ok()
+        .and_then(|out| out.as_str().map(str::to_owned))
 }
 
+/// записи вида "<version>1.20.1-47.2.0</version>" из maven-metadata.xml Forge
 /// записи вида "<version>1.20.1-47.2.0</version>" из maven-metadata.xml Forge
 fn forge_maven_versions(
     http: &std::sync::Arc<super::net::HttpClient>,
@@ -2838,55 +2637,20 @@ fn forge_maven_versions(
         None,
     )?;
     let text = String::from_utf8_lossy(&raw).to_string();
-    let mut versions: Vec<String> = Vec::new();
-    let mut cursor: &str = &text;
-    while let Some(start) = cursor.find("<version>") {
-        let after = &cursor[start + "<version>".len()..];
-        let Some(end) = after.find("</version>") else {
-            break;
-        };
-        let value = after[..end].trim();
-        if !value.is_empty() {
-            versions.push(value.to_owned());
-        }
-        cursor = &after[end + "</version>".len()..];
-    }
-    if versions.is_empty() {
-        return Err("Forge maven не вернул список версий".to_owned());
-    }
-    Ok(versions)
+    niv_server_strings("forge_maven_versions", json!({ "text": text }), "versions")
 }
 
-fn forge_version_key(value: &str) -> Vec<i64> {
-    value
-        .split(['.', '-', '+'])
-        .map(|part| part.parse::<i64>().unwrap_or(0))
-        .collect()
-}
-
+/// версии Minecraft, для которых есть сборки Forge (новые сверху)
 /// версии Minecraft, для которых есть сборки Forge (новые сверху)
 fn forge_game_versions(
     http: &std::sync::Arc<super::net::HttpClient>,
 ) -> Result<Vec<String>, String> {
-    let mut games: Vec<String> = Vec::new();
-    for version in forge_maven_versions(http)? {
-        let Some(split) = version.rfind('-') else {
-            continue;
-        };
-        let game = version[..split].to_owned();
-        if game.is_empty()
-            || !game
-                .chars()
-                .all(|char| char.is_ascii_digit() || char == '.')
-        {
-            continue;
-        }
-        if !games.contains(&game) {
-            games.push(game);
-        }
-    }
-    games.sort_by(|a, b| forge_version_key(b).cmp(&forge_version_key(a)));
-    Ok(games)
+    let versions = forge_maven_versions(http)?;
+    niv_server_strings(
+        "forge_game_versions",
+        json!({ "versions": versions }),
+        "versions",
+    )
 }
 
 fn forge_pick_version(
@@ -2895,28 +2659,20 @@ fn forge_pick_version(
     build: &str,
 ) -> Result<(String, String), String> {
     let versions = forge_maven_versions(http)?;
-    let prefix = format!("{minecraft_version}-");
-    let mut candidates: Vec<String> = versions
-        .into_iter()
-        .filter(|version| version.starts_with(&prefix))
-        .collect();
-    if candidates.is_empty() {
-        return Err(format!(
-            "Forge maven не нашёл сборки для {minecraft_version}"
-        ));
-    }
-    let chosen = if build.trim().is_empty() {
-        Some(candidates.pop().unwrap_or_default())
-    } else {
-        let wanted = format!("{minecraft_version}-{}", build.trim());
-        candidates.into_iter().find(|version| *version == wanted)
-    };
-    let Some(chosen) = chosen else {
-        return Err(format!(
-            "Forge maven не нашёл сборку {minecraft_version}-{build}"
-        ));
-    };
-    let forge_build = chosen.strip_prefix(&prefix).unwrap_or_default().to_owned();
+    let out = niv_server_request(
+        "forge_pick_version",
+        json!({ "versions": versions, "minecraft_version": minecraft_version, "build": build }),
+    )?;
+    let chosen = out
+        .get("chosen")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let forge_build = out
+        .get("forge_build")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
     Ok((chosen, forge_build))
 }
 

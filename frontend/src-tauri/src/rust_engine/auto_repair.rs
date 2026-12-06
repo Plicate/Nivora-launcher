@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use regex::Regex;
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
 use super::platform;
 
@@ -30,7 +30,7 @@ mod apply;
 mod diagnose;
 mod java_requirement;
 mod scan;
-pub(crate) use scan::{ModEntry, scan_mods, scan_mods_full, wrong_loader};
+pub(crate) use scan::{scan_mods, scan_mods_full, wrong_loader, ModEntry};
 
 /// имя файла с локальным состоянием диагностики
 pub(crate) const STATE_FILE: &str = ".nivora-auto-repair.json";
@@ -2630,13 +2630,11 @@ mod tests {
             .iter()
             .find(|issue| issue["id"] == "java_version")
             .unwrap();
-        assert!(
-            !issue["fixes"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|fix| fix["action"] == "install_java")
-        );
+        assert!(!issue["fixes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|fix| fix["action"] == "install_java"));
     }
 
     #[test]
@@ -2753,12 +2751,10 @@ mod tests {
             .map(|fix| fix["action"].as_str().unwrap())
             .collect();
         assert_eq!(actions, ["login_microsoft"]);
-        assert!(
-            report["issues"][0]["title"]
-                .as_str()
-                .unwrap()
-                .contains("войти")
-        );
+        assert!(report["issues"][0]["title"]
+            .as_str()
+            .unwrap()
+            .contains("войти"));
     }
 
     #[test]
@@ -2797,12 +2793,10 @@ mod tests {
         let report = diagnose::diagnose(&input);
         assert_eq!(issue_kinds(&report), ["mixin_failure"]);
         let issue = &report["issues"][0];
-        assert!(
-            issue["detail"]
-                .as_str()
-                .unwrap()
-                .contains("Виновник: abc.jar")
-        );
+        assert!(issue["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Виновник: abc.jar"));
         let disable = &issue["fixes"][0];
         assert_eq!(disable["action"], "disable_mods");
         assert_eq!(disable["params"]["files"], json!(["abc.jar"]));
@@ -2823,11 +2817,9 @@ mod tests {
         let fix = &report["issues"][0]["fixes"][0];
         assert_eq!(fix["action"], "repair_version");
         let evidence = report["issues"][0]["evidence"].as_array().unwrap();
-        assert!(
-            evidence
-                .iter()
-                .any(|line| line.as_str().unwrap().contains("IllegalStateException"))
-        );
+        assert!(evidence
+            .iter()
+            .any(|line| line.as_str().unwrap().contains("IllegalStateException")));
     }
 
     #[test]

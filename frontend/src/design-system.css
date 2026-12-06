@@ -12,9 +12,9 @@
    ============================================================ */
 
 :root {
-  --ds-surface-0: var(--bg, #0f1115);
-  --ds-surface-1: var(--panel, #15181d);
-  --ds-surface-2: var(--panel-raised, #1a1e24);
+  --ds-surface-0: var(--bg);
+  --ds-surface-1: var(--panel);
+  --ds-surface-2: var(--panel-raised);
   --ds-border: var(--line, rgba(255, 255, 255, .07));
   --ds-border-strong: var(--line-strong, rgba(255, 255, 255, .13));
   --ds-radius-control: 10px;
@@ -32,7 +32,6 @@
   --ds-shadow-dialog: 0 4px 16px rgba(15, 23, 42, .1), 0 32px 80px rgba(15, 23, 42, .18);
 }
 
-/* --- типографика: шкала и ритм --- */
 
 body { font-size: 14px; line-height: 1.5; }
 .page-content { line-height: 1.5; }
@@ -43,6 +42,7 @@ body { font-size: 14px; line-height: 1.5; }
 }
 .page-heading h1 { font-size: 26px; margin-bottom: 4px; }
 .section-intro h2 { font-size: 21px; margin: 0 0 8px; }
+.instance-workspace-page .section-intro h2 { font-size: clamp(30px, 3.4vw, 40px); font-weight: 680; letter-spacing: -.022em; }
 .section-intro { margin-bottom: 26px; }
 .section-intro p { font-size: 13.5px; line-height: 1.6; color: var(--muted); }
 .panel-heading { margin-bottom: 18px; }
@@ -62,7 +62,6 @@ body { font-size: 14px; line-height: 1.5; }
   font-variant-numeric: tabular-nums;
 }
 
-/* --- поверхности: карточки с hairline и верхним светом --- */
 
 .panel, .workspace-card, .workspace-header, .mod-card, .account-row, .launcher-profile-card,
 .settings-card, .server-header, .theme-card, .plugin-card, .resource-catalog-row,
@@ -87,7 +86,6 @@ body { font-size: 14px; line-height: 1.5; }
 .panel, .workspace-card, .settings-card, .mod-card, .theme-card, .plugin-card, .store-card,
 .cloud-card, .file-browser-card { padding: 18px 20px; }
 
-/* --- боковая навигация: явный активный пункт --- */
 
 .sidebar { padding: 20px 13px 14px; }
 .nav-list { gap: 2px; }
@@ -120,12 +118,10 @@ body { font-size: 14px; line-height: 1.5; }
 .nav-section-label { font-size: 11px; font-weight: 620; color: var(--muted); }
 .sidebar-group-item { border-radius: var(--ds-radius-button); font-size: 12.5px; }
 
-/* --- топбар и шапка страницы --- */
 
 .topbar { min-height: 58px; padding: 10px clamp(20px, 3.4vw, 40px); }
 .page-content { padding: 30px clamp(20px, 3vw, 38px) 48px; }
 
-/* --- кнопки: цельные варианты, честные состояния --- */
 
 .button {
   min-height: 38px;
@@ -152,14 +148,13 @@ body { font-size: 14px; line-height: 1.5; }
 .button--quiet { border-color: transparent; background: color-mix(in srgb, var(--text) 6%, transparent); }
 .button--quiet:hover:not(:disabled) { background: color-mix(in srgb, var(--text) 10%, transparent); color: var(--text); }
 .button--danger {
-  border-color: color-mix(in srgb, var(--danger, #e5484d) 60%, transparent);
-  background: color-mix(in srgb, var(--danger, #e5484d) 74%, #000);
+  border-color: color-mix(in srgb, var(--danger) 60%, transparent);
+  background: color-mix(in srgb, var(--danger) 74%, #000);
   color: #fff1f0;
 }
-.button--danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger, #e5484d) 86%, #000); }
+.button--danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 86%, #000); }
 .button:disabled { opacity: .5; cursor: not-allowed; }
 
-/* --- поля ввода и селекты: высота, кольцо фокуса --- */
 
 .field input, .field select, .search-bar input, .search-bar select,
 .dialog-input, .create-offline-form input {
@@ -185,7 +180,6 @@ body { font-size: 14px; line-height: 1.5; }
   border-color: color-mix(in srgb, var(--accent, var(--blue)) 65%, transparent);
 }
 
-/* --- плавающие поверхности: единая высота --- */
 
 .dialog-card, .modal-card, .context-menu, .account-menu, .custom-select-menu,
 .workspace-log-popover, .app-tooltip {
@@ -205,7 +199,6 @@ body { font-size: 14px; line-height: 1.5; }
 .dialog-heading { font-size: 17px; font-weight: 660; letter-spacing: -.012em; }
 .dialog-choice { border-radius: 12px; }
 
-/* --- тосты, статусы, прогресс --- */
 
 .toast-message {
   border-radius: 14px;
@@ -216,7 +209,6 @@ body { font-size: 14px; line-height: 1.5; }
 .progress-track { height: 6px; background: color-mix(in srgb, var(--text) 8%, transparent); }
 .status-dot { border-radius: 999px; }
 
-/* --- чекбоксы и переключатели --- */
 
 input[type='checkbox'], input[type='radio'] { border-radius: 6px; }
 input[type='checkbox']:hover:not(:disabled), input[type='radio']:hover:not(:disabled) { border-color: var(--ds-border-strong); }
@@ -230,7 +222,6 @@ input[type='checkbox']:checked, input[type='radio']:checked {
 .empty-card { border-radius: var(--ds-radius-card); border-style: dashed; padding: 40px 32px; }
 .empty-card p { margin-bottom: 14px; }
 
-/* --- контекстное меню и всплывающие подсказки --- */
 
 .app-tooltip {
   border-radius: 9px;
@@ -303,7 +294,7 @@ input[type='checkbox']:checked, input[type='radio']:checked {
     opacity .18s ease;
 }
 .workspace-check input[type='checkbox']:checked {
-  background-color: var(--accent, var(--blue, #3d8bfd));
+  background-color: var(--accent, var(--blue));
   background-image: radial-gradient(circle at center, #fff 7px, transparent 8px);
   background-size: 16px 16px;
   background-repeat: no-repeat;
@@ -311,7 +302,7 @@ input[type='checkbox']:checked, input[type='radio']:checked {
 }
 .workspace-check input[type='checkbox']:disabled { opacity: .45; cursor: not-allowed; }
 .workspace-check input[type='checkbox']:focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--accent, var(--blue, #3d8bfd)) 60%, transparent);
+  outline: 2px solid color-mix(in srgb, var(--accent, var(--blue)) 60%, transparent);
   outline-offset: 2px;
 }
 
@@ -337,7 +328,6 @@ input[type='checkbox']:checked, input[type='radio']:checked {
   padding: 12px 14px;
 }
 
-/* ============== round 3 polish (2026-11-17): кнопки не переносятся, панели импорта, рейл студии ============== */
 .button { white-space: nowrap; }
 .plugin-import-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 14px; }
 .studio-rail { min-width: 78px; }

@@ -28,6 +28,31 @@ struct Recording {
 static RECORDER: Mutex<Option<Recording>> = Mutex::new(None);
 static ENCODERS_CACHE: Mutex<Option<Vec<String>>> = Mutex::new(None);
 
+/// один процесс буфера клипов на приложение
+struct ClipBuffer {
+    child: Child,
+    dir: PathBuf,
+    segment_seconds: i64,
+    buffer_seconds: i64,
+    clip_seconds: i64,
+    instance: String,
+    encoder: String,
+    started_at: f64,
+    stop_pruner: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pruner: Option<std::thread::JoinHandle<()>>,
+}
+
+static CLIP_BUFFER: Mutex<Option<ClipBuffer>> = Mutex::new(None);
+
+/// длительность одного сегмента буфера, секунд
+pub(crate) const CLIP_SEGMENT_SECONDS: i64 = 5;
+/// имя каталога сохранённых клипов внутри игрового каталога
+pub(crate) const CLIPS_DIR_NAME: &str = "clips";
+/// корень буфера сегментов внутри игрового каталога
+pub(crate) const CLIPS_BUFFER_ROOT: &str = "clips-buffer";
+const SEGMENT_PREFIX: &str = "seg_";
+const SEGMENT_SUFFIX: &str = ".mkv";
+
 fn unix_now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -35,26 +60,9 @@ fn unix_now() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// собирает аргументы ffmpeg для записи экрана
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_recording_args(
-    display: &str,
-    fps: i64,
-    quality: i64,
-    encoder: &str,
-    container: &str,
-    audio: bool,
-    output: &str,
-    vaapi_device: &str,
-) -> Vec<String> {
-    let fps = fps.clamp(15, 120);
-    let quality = quality.clamp(15, 35);
-    // запись останавливается буквой `q` в stdin ffmpeg
-    let mut args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "warning".into()];
-    if encoder == "vaapi" {
-        args.extend(["-vaapi_device".into(), vaapi_device.into()]);
-    }
-    args.extend([
+/// аргументы захвата: экран x11grab и звук pulse
+fn input_args(display: &str, fps: i64, audio: bool) -> Vec<String> {
+    let mut args: Vec<String> = vec![
         "-f".into(),
         "x11grab".into(),
         "-draw_mouse".into(),
@@ -63,7 +71,7 @@ pub(crate) fn build_recording_args(
         fps.to_string(),
         "-i".into(),
         display.into(),
-    ]);
+    ];
     if audio {
         args.extend([
             "-f".into(),
@@ -74,6 +82,12 @@ pub(crate) fn build_recording_args(
             "default".into(),
         ]);
     }
+    args
+}
+
+/// аргументы кодирования: аппаратный кодировщик или x264
+fn encode_args(encoder: &str, quality: i64, audio: bool) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
     if encoder == "nvenc" {
         args.extend([
             "-c:v".into(),
@@ -119,6 +133,30 @@ pub(crate) fn build_recording_args(
     } else {
         args.push("-an".into());
     }
+    args
+}
+
+/// собирает аргументы ffmpeg для записи экрана
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_recording_args(
+    display: &str,
+    fps: i64,
+    quality: i64,
+    encoder: &str,
+    container: &str,
+    audio: bool,
+    output: &str,
+    vaapi_device: &str,
+) -> Vec<String> {
+    let fps = fps.clamp(15, 120);
+    let quality = quality.clamp(15, 35);
+    // запись останавливается буквой `q` в stdin ffmpeg
+    let mut args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "warning".into()];
+    if encoder == "vaapi" {
+        args.extend(["-vaapi_device".into(), vaapi_device.into()]);
+    }
+    args.extend(input_args(&display, fps, audio));
+    args.extend(encode_args(encoder, quality, audio));
     if container == "mkv" {
         args.extend(["-f".into(), "matroska".into()]);
     } else {
@@ -130,6 +168,48 @@ pub(crate) fn build_recording_args(
         ]);
     }
     args.push(output.into());
+    args
+}
+
+/// собирает аргументы ffmpeg для буфера клипов: непрерывные сегменты
+pub(crate) fn build_segment_args(
+    display: &str,
+    fps: i64,
+    quality: i64,
+    encoder: &str,
+    audio: bool,
+    vaapi_device: &str,
+    segment_seconds: i64,
+    output_pattern: &str,
+) -> Vec<String> {
+    let fps = fps.clamp(15, 120);
+    let quality = quality.clamp(15, 35);
+    // сегменты досматриваются позже, поэтому x264 пишется с включёнными
+    // ключевыми кадрами каждые segment_seconds
+    let mut args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "warning".into()];
+    if encoder == "vaapi" {
+        args.extend(["-vaapi_device".into(), vaapi_device.into()]);
+    }
+    args.extend(input_args(&display, fps, audio));
+    let mut encoding = encode_args(encoder, quality, audio);
+    if encoder == "x264" {
+        encoding.extend([
+            "-g".into(),
+            (segment_seconds * fps).to_string(),
+            "-keyint_min".into(),
+            (segment_seconds * fps).to_string(),
+        ]);
+    }
+    args.extend(encoding);
+    args.extend([
+        "-f".into(),
+        "segment".into(),
+        "-segment_time".into(),
+        segment_seconds.to_string(),
+        "-reset_timestamps".into(),
+        "1".into(),
+        output_pattern.into(),
+    ]);
     args
 }
 
@@ -499,6 +579,487 @@ fn terminate_process(child: &mut Child) {
     }
 }
 
+fn clip_status_locked(buffer: Option<&mut ClipBuffer>) -> Value {
+    match buffer {
+        Some(buffer) => {
+            let active = buffer
+                .child
+                .try_wait()
+                .map(|status| status.is_none())
+                .unwrap_or(false);
+            let segments = segment_list(&buffer.dir)
+                .map(|files| files.len())
+                .unwrap_or(0);
+            json!({
+                "active": active,
+                "instance": buffer.instance,
+                "dir": buffer.dir.to_string_lossy(),
+                "segments": segments,
+                "segment_seconds": buffer.segment_seconds,
+                "buffer_seconds": buffer.buffer_seconds,
+                "clip_seconds": buffer.clip_seconds,
+                "encoder": buffer.encoder,
+                "started_at": buffer.started_at,
+            })
+        }
+        None => json!({
+            "active": false,
+            "instance": "",
+            "dir": "",
+            "segments": 0,
+            "segment_seconds": CLIP_SEGMENT_SECONDS,
+            "buffer_seconds": 0,
+            "clip_seconds": 0,
+            "encoder": "",
+            "started_at": 0.0,
+        }),
+    }
+}
+
+pub(crate) fn clip_buffer_status(_request: &Value) -> Result<Value, String> {
+    let mut guard = CLIP_BUFFER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Ok(clip_status_locked(guard.as_mut()))
+}
+
+/// читает сегменты буфера, отсортированные по номеру
+fn segment_list(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut files: Vec<(u64, PathBuf)> = Vec::new();
+    let entries =
+        fs::read_dir(dir).map_err(|error| format!("Не удалось прочитать буфер клипов: {error}"))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap_or_default();
+        if !(name.starts_with(SEGMENT_PREFIX) && name.ends_with(SEGMENT_SUFFIX)) {
+            continue;
+        }
+        let index: u64 = name[SEGMENT_PREFIX.len()..name.len() - SEGMENT_SUFFIX.len()]
+            .parse()
+            .unwrap_or(0);
+        files.push((index, path));
+    }
+    files.sort_by_key(|(index, _)| *index);
+    Ok(files.into_iter().map(|(_, path)| path).collect())
+}
+
+/// выбирает сегменты с конца, пока не наберётся clip_seconds
+fn pick_clip_segments(files: &[PathBuf], clip_seconds: i64, segment_seconds: i64) -> Vec<PathBuf> {
+    let mut picked: Vec<PathBuf> = Vec::new();
+    let mut covered = 0i64;
+    for path in files.iter().rev() {
+        if !picked.is_empty() && covered >= clip_seconds {
+            break;
+        }
+        covered += segment_seconds;
+        picked.push(path.clone());
+    }
+    picked.reverse();
+    picked
+}
+
+/// удаляет сегменты старше max_age_seconds, возвращает сколько убрано
+fn prune_segments(dir: &Path, max_age_seconds: i64, now_unix: f64) -> usize {
+    let mut removed = 0usize;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap_or_default();
+        if !(name.starts_with(SEGMENT_PREFIX) && name.ends_with(SEGMENT_SUFFIX)) {
+            continue;
+        }
+        let age = entry
+            .metadata()
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+            .map(|since| now_unix - since.as_secs_f64())
+            .unwrap_or(0.0);
+        if age >= max_age_seconds as f64 {
+            if fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+fn clip_buffer_dir(
+    store: &super::config::ConfigStore,
+    instance_name: &str,
+) -> Result<PathBuf, String> {
+    let safe_instance: String = instance_name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || "--_ ".contains(c) {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(48)
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    let safe_instance = if safe_instance.is_empty() {
+        "game".to_owned()
+    } else {
+        safe_instance
+    };
+    let dir = store
+        .game_dir()?
+        .join(CLIPS_BUFFER_ROOT)
+        .join(safe_instance);
+    fs::create_dir_all(&dir)
+        .map_err(|error| format!("Не удалось создать каталог буфера клипов: {error}"))?;
+    Ok(dir)
+}
+
+/// самый свежий каталог сегментов — для сохранения после вылета игры
+fn latest_buffer_dir(store: &super::config::ConfigStore) -> Result<Option<PathBuf>, String> {
+    let root = store.game_dir()?.join(CLIPS_BUFFER_ROOT);
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Ok(None);
+    };
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let fresh = fs::read_dir(&path)
+            .map(|items| {
+                items
+                    .flatten()
+                    .filter_map(|item| item.metadata().ok())
+                    .filter_map(|meta| meta.modified().ok())
+                    .max()
+            })
+            .unwrap_or(None);
+        if fresh.is_none() {
+            continue;
+        }
+        let fresh = fresh.unwrap();
+        let better = match &best {
+            Some((at, _)) => fresh > *at,
+            None => true,
+        };
+        if better {
+            best = Some((fresh, path));
+        }
+    }
+    Ok(best.map(|(_, path)| path))
+}
+
+pub(crate) fn clip_buffer_start(request: &Value) -> Result<Value, String> {
+    let store = super::config::ConfigStore::load()?;
+    let instance_name = request
+        .get("instance_name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let overlay = store.object_setting("overlay_settings");
+    let value_i64 =
+        |key: &str, fallback: i64| overlay.get(key).and_then(Value::as_i64).unwrap_or(fallback);
+    let value_str = |key: &str, fallback: &str| -> String {
+        overlay
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or(fallback)
+            .to_owned()
+    };
+    let value_bool = |key: &str, fallback: bool| {
+        overlay
+            .get(key)
+            .and_then(Value::as_bool)
+            .unwrap_or(fallback)
+    };
+    if !value_bool("clip_buffer_enabled", true) {
+        return Err("Буфер клипов отключён в настройках оверлея".to_owned());
+    }
+    let buffer_seconds = value_i64("clip_buffer_seconds", 60).clamp(30, 600);
+    let clip_seconds = value_i64("clip_length_seconds", 15).clamp(5, 60);
+
+    let mut guard = CLIP_BUFFER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let already_running = guard
+        .as_mut()
+        .map(|buffer| {
+            buffer
+                .child
+                .try_wait()
+                .map(|status| status.is_none())
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    if already_running {
+        return Err("Буфер клипов уже работает".to_owned());
+    }
+    let ffmpeg = super::turbo::find_in_path("ffmpeg")
+        .ok_or_else(|| "ffmpeg не найден. Установите ffmpeg, чтобы записывать игры".to_owned())?;
+    let display = std::env::var("DISPLAY").unwrap_or_default();
+    if display.is_empty() {
+        return Err(
+            "Буфер клипов доступен в X11/XWayland-сессии: переменная DISPLAY не задана".to_owned(),
+        );
+    }
+    let mut cache = ENCODERS_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.is_none() {
+        *cache = Some(detect_encoders(&ffmpeg));
+    }
+    let encoders = cache.clone().unwrap_or_default();
+    let encoder_kind = pick_encoder(&value_str("recording_encoder", "auto"), &encoders);
+    let encoder = encoder_name(encoder_kind);
+    let dir = clip_buffer_dir(&store, &instance_name)?;
+    // старые сегменты прошлой сессии сразу подрезаются под окно буфера
+    prune_segments(&dir, buffer_seconds, unix_now());
+    let pattern = dir
+        .join(format!("{SEGMENT_PREFIX}%05d{SEGMENT_SUFFIX}"))
+        .to_string_lossy()
+        .into_owned();
+    let args = build_segment_args(
+        &display,
+        value_i64("recording_fps", 60),
+        value_i64("recording_quality", 23),
+        encoder_kind,
+        value_bool("recording_audio", true),
+        DEFAULT_VAAPI_DEVICE,
+        CLIP_SEGMENT_SECONDS,
+        &pattern,
+    );
+    let log_path = dir.join("last-clip-buffer.log");
+    let log_handle = File::create(&log_path)
+        .map_err(|error| format!("Не удалось открыть журнал ffmpeg: {error}"))?;
+    let mut command = super::platform::command(&ffmpeg);
+    command
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log_handle));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // flag CREATE_NO_WINDOW
+    }
+    let child = command
+        .spawn()
+        .map_err(|error| format!("Не удалось запустить ffmpeg: {error}"))?;
+    let stop_pruner = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pruner_dir = dir.clone();
+    let pruner_stop = stop_pruner.clone();
+    let pruner = std::thread::spawn(move || {
+        while !pruner_stop.load(std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            if pruner_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            prune_segments(&pruner_dir, buffer_seconds, unix_now());
+        }
+    });
+    let buffer = ClipBuffer {
+        child,
+        dir,
+        segment_seconds: CLIP_SEGMENT_SECONDS,
+        buffer_seconds,
+        clip_seconds,
+        instance: instance_name.clone(),
+        encoder: encoder.to_owned(),
+        started_at: unix_now(),
+        stop_pruner,
+        pruner: Some(pruner),
+    };
+    *guard = Some(buffer);
+    let summary = clip_status_locked(guard.as_mut());
+    drop(guard);
+    drop(cache);
+    events::emit_status_event("clips-changed", "Буфер клипов запущен");
+    Ok(summary)
+}
+
+pub(crate) fn clip_buffer_stop(_request: &Value) -> Result<Value, String> {
+    let mut guard = CLIP_BUFFER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let running: Option<&mut ClipBuffer> = match guard.as_mut() {
+        Some(buffer) => {
+            let alive = buffer
+                .child
+                .try_wait()
+                .map(|status| status.is_none())
+                .unwrap_or(false);
+            if alive {
+                Some(buffer)
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    if let Some(buffer) = running {
+        if let Some(stdin) = buffer.child.stdin.as_mut() {
+            let _ = stdin.write_all(b"q");
+            let _ = stdin.flush();
+        }
+        if !wait_with_timeout(&mut buffer.child, std::time::Duration::from_secs(10)) {
+            terminate_process(&mut buffer.child);
+            if !wait_with_timeout(&mut buffer.child, std::time::Duration::from_secs(5)) {
+                let _ = buffer.child.kill();
+                let _ = buffer.child.wait();
+            }
+        }
+    }
+    let mut summary = clip_status_locked(guard.as_mut());
+    summary["active"] = json!(false);
+    if let Some(mut buffer) = guard.take() {
+        buffer
+            .stop_pruner
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(pruner) = buffer.pruner.take() {
+            let _ = pruner.join();
+        }
+    }
+    drop(guard);
+    events::emit_status_event("clips-changed", "Буфер клипов остановлен");
+    Ok(summary)
+}
+
+pub(crate) fn clip_save(request: &Value) -> Result<Value, String> {
+    let store = super::config::ConfigStore::load()?;
+    let overlay = store.object_setting("overlay_settings");
+    let default_clip = overlay
+        .get("clip_length_seconds")
+        .and_then(Value::as_i64)
+        .unwrap_or(15)
+        .clamp(5, 60);
+    let clip_seconds = request
+        .get("clip_seconds")
+        .and_then(Value::as_i64)
+        .map(|value| value.clamp(5, 60))
+        .unwrap_or(default_clip);
+    let buffer_seconds = overlay
+        .get("clip_buffer_seconds")
+        .and_then(Value::as_i64)
+        .unwrap_or(60)
+        .clamp(30, 600);
+
+    let dir = {
+        let mut guard = CLIP_BUFFER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.as_mut() {
+            Some(buffer) => Some(buffer.dir.clone()),
+            None => None,
+        }
+    };
+    let dir = match dir {
+        Some(dir) => dir,
+        None => latest_buffer_dir(&store)?.ok_or_else(|| {
+            "Буфер клипов не запущен — он включается вместе с игрой в оверлее".to_owned()
+        })?,
+    };
+    let mut files = segment_list(&dir)?;
+    if files.is_empty() {
+        return Err("Буфер клипов пуст — нечего сохранять".to_owned());
+    }
+    // пока буфер жив, последний сегмент ещё пишется — его не трогаем
+    let live = {
+        let mut guard = CLIP_BUFFER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .as_mut()
+            .map(|buffer| {
+                buffer
+                    .child
+                    .try_wait()
+                    .map(|status| status.is_none())
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false)
+    };
+    if live {
+        if files.len() < 2 {
+            return Err("Буфер ещё пишет первый сегмент — секунду".to_owned());
+        }
+        files.pop();
+    }
+    let picked = pick_clip_segments(&files, clip_seconds, CLIP_SEGMENT_SECONDS);
+    let output_dir = store.game_dir()?.join(CLIPS_DIR_NAME);
+    fs::create_dir_all(&output_dir)
+        .map_err(|error| format!("Не удалось создать каталог клипов: {error}"))?;
+    let instance = dir
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or("game")
+        .to_owned();
+    let output = output_dir
+        .join(format!("{} {}.mp4", local_timestamp(), instance))
+        .to_string_lossy()
+        .into_owned();
+    let list_path = dir.join("clip-list.txt");
+    {
+        let mut list = String::new();
+        for path in &picked {
+            let name = path
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .unwrap_or_default();
+            list.push_str(&format!("file '{name}'\n"));
+        }
+        fs::write(&list_path, list)
+            .map_err(|error| format!("Не удалось подготовить список сегментов: {error}"))?;
+    }
+    let ffmpeg = super::turbo::find_in_path("ffmpeg")
+        .ok_or_else(|| "ffmpeg не найден. Установите ffmpeg, чтобы собирать клипы".to_owned())?;
+    let outcome = super::platform::command(&ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+        ])
+        .arg(&list_path)
+        .args(["-c", "copy", "-movflags", "+faststart", "-y"])
+        .arg(&output)
+        .stdin(Stdio::null())
+        .status();
+    let _ = fs::remove_file(&list_path);
+    match outcome {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            return Err(format!(
+                "ffmpeg не собрал клип (код {}): подробности в clips-buffer журнале",
+                status.code().unwrap_or(-1)
+            ))
+        }
+        Err(error) => return Err(format!("Не удалось запустить ffmpeg: {error}")),
+    }
+    let size_bytes = fs::metadata(&output).map(|meta| meta.len()).unwrap_or(0);
+    events::emit_status_event("clips-changed", "Клип сохранён");
+    Ok(json!({
+        "file": output,
+        "size_bytes": size_bytes,
+        "seconds": picked.len() as i64 * CLIP_SEGMENT_SECONDS,
+        "segments": picked.len(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -632,6 +1193,79 @@ mod tests {
     /// проверяет полный цикл записи через движок с подменным ffmpeg
     #[cfg(unix)] // на Unix ffmpeg подменяется shell-скриптом
     #[test]
+    fn clip_picks_latest_segments_up_to_length() {
+        let files: Vec<PathBuf> = (0..6)
+            .map(|index| PathBuf::from(format!("seg_{index:05}.mkv")))
+            .collect();
+        let picked = pick_clip_segments(&files, 15, 5);
+        assert_eq!(picked.len(), 3);
+        assert_eq!(picked[0], PathBuf::from("seg_00003.mkv"));
+        assert_eq!(picked[2], PathBuf::from("seg_00005.mkv"));
+        // короткий буфер отдаёт всё, что есть
+        assert_eq!(pick_clip_segments(&files, 15, 30).len(), 6);
+    }
+
+    fn clip_segment_list_sorts_by_index() {
+        let dir = std::env::temp_dir().join(format!("nivora-clip-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "seg_00002.mkv",
+            "seg_00000.mkv",
+            "seg_00001.mkv",
+            "note.txt",
+        ] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        let files = segment_list(&dir).unwrap();
+        let names: Vec<String> = files
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["seg_00000.mkv", "seg_00001.mkv", "seg_00002.mkv"]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn clip_prune_drops_only_old_segments() {
+        let dir = std::env::temp_dir().join(format!("nivora-clip-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("seg_00000.mkv"), b"x").unwrap();
+        let now = unix_now();
+        // свежие файлы переживают большое окно
+        assert_eq!(prune_segments(&dir, 3600, now), 0);
+        assert!(dir.join("seg_00000.mkv").exists());
+        // нулевое окно убирает всё
+        assert_eq!(prune_segments(&dir, 0, now), 1);
+        assert!(!dir.join("seg_00000.mkv").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn segment_args_end_with_muxer_and_pattern() {
+        let args = build_segment_args(
+            ":0",
+            60,
+            23,
+            "x264",
+            false,
+            "/dev/dri/renderD128",
+            5,
+            "/tmp/b/seg_%05d.mkv",
+        );
+        assert_eq!(args.last().unwrap(), "/tmp/b/seg_%05d.mkv");
+        let position = args.iter().position(|arg| arg == "-f").unwrap();
+        assert_eq!(args[position + 1], "segment");
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "-segment_time" && pair[1] == "5"));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "-g" && pair[1] == "300"));
+    }
+
     fn recording_lifecycle_through_engine_handle() {
         let root =
             std::env::temp_dir().join(format!("nivora-recorder-cycle-{}", std::process::id()));

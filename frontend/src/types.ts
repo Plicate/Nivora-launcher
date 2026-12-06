@@ -79,6 +79,29 @@ export interface OverlaySettings {
   metrics_temperatures: boolean
   system_metrics_display: 'overlay' | 'always' | string
   show_chat: boolean
+  clip_buffer_enabled: boolean
+  clip_buffer_seconds: number
+  clip_length_seconds: number
+  hotkey_clip: string
+}
+
+export interface ClipBufferStatus {
+  active: boolean
+  instance: string
+  dir: string
+  segments: number
+  segment_seconds: number
+  buffer_seconds: number
+  clip_seconds: number
+  encoder: string
+  started_at: number
+}
+
+export interface ClipSaveResult {
+  file: string
+  size_bytes: number
+  seconds: number
+  segments: number
 }
 
 export interface RecordingStatus {
@@ -121,6 +144,7 @@ export interface OverlayState {
   system_metrics?: SystemMetricsSnapshot
   mods: OverlayModEntry[]
   recording: RecordingStatus
+  clips?: ClipBufferStatus
   overlay: OverlaySettings
 }
 
@@ -392,8 +416,9 @@ export interface RemoteReleaseInfo {
   published_at: string
   notes: string
   assets: Array<{ name: string; url: string }>
-  /** как эта сборка умеет обновляться: tauri, pacman или none */
+  /** как эта сборка умеет обновляться: pacman, rpm, deb, installer или none */
   package_channel: string
+  install_asset: { name: string; url: string; sha256: string } | null
 }
 
 export interface SkinExportResult {
@@ -1075,7 +1100,6 @@ export interface InstanceDetails {
   snapshots: Record<string, ServerSnapshot[]>
 }
 
-// сравнение экземпляров
 
 export interface InstanceDiffEntry {
   path: string
@@ -1146,7 +1170,6 @@ export interface InstancePortResult {
   details: InstanceDetails
 }
 
-// автонастройка экземпляра
 
 /** режим автонастройки: что важнее — картинка или кадры */
 export type AutotuneMode = 'balanced' | 'quality' | 'performance'
@@ -1223,7 +1246,6 @@ export interface AutotuneResult {
   skipped_minecraft_options?: string[]
 }
 
-// настройки автора плагинов
 
 export interface PluginVerifyResult {
   id: string
@@ -1237,7 +1259,6 @@ export interface PluginKeypairResult {
   public_pem: string
 }
 
-// закрепления и безопасное обновление
 
 export interface InstancePin {
   kind: 'world' | 'mod' | 'resourcepack' | 'shader' | 'server'
@@ -1605,6 +1626,7 @@ export interface BackendEvent {
   current?: number
   total?: number | null
   metrics?: ServerMetrics
+  level?: number
   launch_id?: string
   log_id?: string
   sequence?: number
